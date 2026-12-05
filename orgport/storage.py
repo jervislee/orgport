@@ -406,6 +406,7 @@ class OrgStorage:
         deadline: Any = None,
         body: str = "",
         file_title: Optional[str] = None,
+        tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Quick-capture a new entry into filename (creating it if needed)."""
         with self._lock:
@@ -421,6 +422,7 @@ class OrgStorage:
                     scheduled=scheduled,
                     deadline=deadline,
                     body=body,
+                    tags=tags,
                 )
 
             if created_file:
@@ -608,6 +610,20 @@ class OrgStorage:
                     raise ValidationError(f"日期格式錯誤：{date_str}") from exc
             docs = self._load_all_docs()
             return build_agenda(docs, today=ref_date)
+
+    def list_tags(self, exclude_archive: bool = True) -> List[str]:
+        """Return sorted unique tags across all safe .org files."""
+        with self._lock:
+            docs = self._load_all_docs()
+            tags_set: Set[str] = set()
+            for fname, doc in docs.items():
+                if exclude_archive and fname.lower() == "archive.org":
+                    continue
+                for node in doc.nodes:
+                    for tag in node.tags:
+                        if tag:
+                            tags_set.add(tag)
+            return sorted(tags_set, key=lambda s: (s.lower(), s))
 
     def search(self, query: str) -> List[Dict[str, Any]]:
         """Full-text search across all .org files."""

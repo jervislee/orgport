@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "orgport"))
 
+import org_parser  # noqa: E402
 from org_parser import (  # noqa: E402
     add_node,
     build_agenda,
@@ -402,6 +403,213 @@ class TestOrgParser(unittest.TestCase):
         self.assertEqual(body_hits[0]["snippet"], "內文 keyword_hit")
         file_hits = search_documents({"mix.org": doc}, "mix.org")
         self.assertEqual(len(file_hits), 5)
+
+    def test_cjk_unicode_tags_parse_serialize_dedup_and_validation(self) -> None:
+        self.assertEqual(org_parser.MAX_TAGS_PER_NODE, 50)
+        self.assertEqual(org_parser.MAX_TAG_LENGTH, 64)
+        self.assertEqual(org_parser.MAX_REPEATER_INTERVAL, 999)
+
+        src = "* TODO 標籤解析測試 :工作:urgent:重要@1:work#2:100%:工作:\n"
+        doc = parse_org(src)
+        self.assertEqual(doc.nodes[0].tags, ["工作", "urgent", "重要@1", "work#2", "100%", "工作"])
+
+        # add_node and update_node deduplicate tags preserving order and support CJK + @#%
+        doc2, _ = add_node(doc, title="新增標籤", todo="TODO", tags=["工作", "urgent", "工作", "重要@1"])
+        self.assertEqual(doc2.nodes[1].tags, ["工作", "urgent", "重要@1"])
+        reparsed = parse_org(serialize_org(doc2))
+        self.assertEqual(reparsed.nodes[1].tags, ["工作", "urgent", "重要@1"])
+
+        doc3, _ = update_node(doc2, "n0", {"tags": ["個人", "work#2", "個人"]})
+        self.assertEqual(doc3.nodes[0].tags, ["個人", "work#2"])
+
+        # Boundary valid: 64-char tag and 50 tags
+        max_len_tag = "a" * 64
+        doc_ok, _ = update_node(doc2, "n0", {"tags": [max_len_tag]})
+        self.assertEqual(doc_ok.nodes[0].tags, [max_len_tag])
+        fifty_tags = [f"t{i}" for i in range(50)]
+        doc_50, _ = update_node(doc2, "n0", {"tags": fifty_tags})
+        self.assertEqual(len(doc_50.nodes[0].tags), 50)
+
+        # Invalid tags must raise ValueError
+        for bad_tags in (
+            ["a:b"],
+            ["a b"],
+            ["a\nb"],
+            ["a\rb"],
+            ["a<b"],
+            ["a>b"],
+            ["a*b"],
+            ["a/b"],
+            ["x" * 65],
+            [f"t{i}" for i in range(51)],
+        ):
+            with self.assertRaises(ValueError):
+                add_node(doc, title="無效標籤", tags=bad_tags)
+            with self.assertRaises(ValueError):
+                update_node(doc, "n0", {"tags": bad_tags})
+
+    def test_repeater_parsing_and_normalization(self) -> None:
+        ts_plain = org_parser.parse_timestamp("<2026-12-05 Sat>")
+        self.assertIsNotNone(ts_plain)
+        self.assertEqual(ts_plain["repeater"], "")
+
+        ts_rep = org_parser.parse_timestamp("<2026-12-05 Sat 09:30 +1w -2d>")
+        self.assertIsNotNone(ts_rep)
+        self.assertEqual(ts_rep["date"], "2026-12-05")
+        self.assertEqual(ts_rep["time"], "09:30")
+        self.assertEqual(ts_rep["suffix"], "+1w -2d")
+        self.assertEqual(ts_rep["repeater"], "+1w")
+
+        self.assertEqual(org_parser.parse_timestamp("<2026-12-05 Sat ++2w>")["repeater"], "++2w")
+        self.assertEqual(org_parser.parse_timestamp("<2026-12-05 Sat .+1m>")["repeater"], ".+1m")
+
+        # Merging and replacing repeater via update_node preserves time & non-repeater suffix
+        doc = parse_org("* TODO 週期任務\n")
+        doc, _ = update_node(
+            doc,
+            "n0",
+            {
+                "scheduled": {
+                    "date": "2026-12-05",
+                    "time": "09:30",
+                    "suffix": "-2d",
+                    "repeater": "+1w",
+                }
+            },
+        )
+        self.assertEqual(doc.nodes[0].scheduled["repeater"], "+1w")
+        self.assertEqual(doc.nodes[0].scheduled["time"], "09:30")
+        self.assertIn("-2d", doc.nodes[0].scheduled["suffix"])
+        self.assertIn("+1w", doc.nodes[0].scheduled["suffix"])
+
+        doc, _ = update_node(
+            doc,
+            "n0",
+            {
+                "scheduled": {
+                    "date": "2026-12-05",
+                    "time": "09:30",
+                    "suffix": doc.nodes[0].scheduled["suffix"],
+                    "repeater": "++2w",
+                }
+            },
+        )
+        self.assertEqual(doc.nodes[0].scheduled["repeater"], "++2w")
+        self.assertIn("-2d", doc.nodes[0].scheduled["suffix"])
+        self.assertNotIn("+1w", doc.nodes[0].scheduled["suffix"].replace("++2w", ""))
+
+        # Invalid repeaters must raise ValueError
+        for bad_rep in ("+0d", "+1000d", "+1x", "+1d\n* Hack", "++1d]", "1d"):
+            with self.assertRaises(ValueError):
+                add_node(
+                    doc,
+                    title="無效週期",
+                    scheduled={"date": "2026-12-05", "repeater": bad_rep},
+                )
+            with self.assertRaises(ValueError):
+                update_node(
+                    doc,
+                    "n0",
+                    {"deadline": {"date": "2026-12-05", "repeater": bad_rep}},
+                )
+
+    def test_advance_timestamp_repeater_modes_and_clamping(self) -> None:
+        # '+' mode advances by 1 interval from timestamp date
+        shifted_plus = org_parser.advance_timestamp_repeater(
+            {"date": "2026-12-01", "time": "09:00", "suffix": "+1w -2d", "repeater": "+1w"},
+            today=dt.date(2026, 12, 20),
+        )
+        self.assertEqual(shifted_plus["date"], "2026-12-08")
+        self.assertEqual(shifted_plus["time"], "09:00")
+        self.assertEqual(shifted_plus["repeater"], "+1w")
+        self.assertIn("-2d", shifted_plus["suffix"])
+
+        # '.+' mode advances by 1 interval from today
+        shifted_dot = org_parser.advance_timestamp_repeater(
+            {"date": "2026-12-01", "repeater": ".+3d"},
+            today=dt.date(2026, 12, 20),
+        )
+        self.assertEqual(shifted_dot["date"], "2026-12-23")
+
+        # '++' mode catches up past today by multiples of interval
+        shifted_double_overdue = org_parser.advance_timestamp_repeater(
+            {"date": "2026-12-01", "repeater": "++1w"},
+            today=dt.date(2026, 12, 20),
+        )
+        self.assertEqual(shifted_double_overdue["date"], "2026-12-22")
+
+        # '++' mode when date is already strictly after today still advances at least 1 step
+        shifted_double_future = org_parser.advance_timestamp_repeater(
+            {"date": "2026-12-25", "repeater": "++1w"},
+            today=dt.date(2026, 12, 20),
+        )
+        self.assertEqual(shifted_double_future["date"], "2027-01-01")
+
+        # Month-end and leap-year clamping via calendar.monthrange
+        self.assertEqual(
+            org_parser.advance_timestamp_repeater(
+                {"date": "2026-01-31", "repeater": "+1m"},
+                today=dt.date(2026, 1, 31),
+            )["date"],
+            "2026-02-28",
+        )
+        self.assertEqual(
+            org_parser.advance_timestamp_repeater(
+                {"date": "2024-02-29", "repeater": "+1y"},
+                today=dt.date(2024, 2, 29),
+            )["date"],
+            "2025-02-28",
+        )
+        self.assertEqual(
+            org_parser.advance_timestamp_repeater(
+                {"date": "2024-01-31", "repeater": "+1m"},
+                today=dt.date(2024, 1, 31),
+            )["date"],
+            "2024-02-29",
+        )
+
+    def test_update_node_repeat_on_done_and_clear_repeater(self) -> None:
+        src = (
+            "#+TODO: NEXT WAITING | DONE\n\n"
+            "* NEXT 週期回報\n"
+            "SCHEDULED: <2026-12-05 Sat 09:30 +1w -2d> DEADLINE: <2026-12-10 Thu +1m>\n"
+        )
+        doc = parse_org(src)
+        done_now = dt.datetime(2026, 12, 6, 10, 15)
+        doc2, _ = update_node(doc, "n0", {"todo": "DONE"}, now=done_now)
+
+        n0 = doc2.nodes[0]
+        self.assertEqual(n0.todo, "NEXT")
+        self.assertIsNone(n0.closed)
+        self.assertEqual(n0.scheduled["date"], "2026-12-12")
+        self.assertEqual(n0.scheduled["time"], "09:30")
+        self.assertEqual(n0.scheduled["repeater"], "+1w")
+        self.assertIn("-2d", n0.scheduled["suffix"])
+        self.assertEqual(n0.deadline["date"], "2027-01-10")
+        self.assertEqual(n0.deadline["repeater"], "+1m")
+        self.assertIn(":LAST_REPEAT: [2026-12-06 Sun 10:15]", n0.properties_lines)
+
+        # Completing again updates :LAST_REPEAT: without duplicating property line
+        later_now = dt.datetime(2026, 12, 12, 8, 0)
+        doc3, _ = update_node(doc2, "n0", {"todo": "DONE"}, now=later_now)
+        last_repeat_lines = [
+            ln for ln in doc3.nodes[0].properties_lines if ":LAST_REPEAT:" in ln
+        ]
+        self.assertEqual(last_repeat_lines, [":LAST_REPEAT: [2026-12-12 Sat 08:00]"])
+
+        # Clearing repeaters and marking DONE in the same update transitions to DONE normally
+        doc4, _ = update_node(
+            doc3,
+            "n0",
+            {
+                "scheduled": {"date": "2026-12-19", "repeater": ""},
+                "deadline": None,
+                "todo": "DONE",
+            },
+            now=later_now,
+        )
+        self.assertEqual(doc4.nodes[0].todo, "DONE")
+        self.assertEqual(doc4.nodes[0].closed, "[2026-12-12 Sat 08:00]")
 
 
 if __name__ == "__main__":

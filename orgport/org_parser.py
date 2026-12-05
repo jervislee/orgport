@@ -5,6 +5,7 @@ Compatible with Python 3.8+ standard library with zero external dependencies.
 
 from __future__ import annotations
 
+import calendar
 import copy
 import datetime as _dt
 import re
@@ -14,6 +15,9 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_ACTIVE_KEYWORDS: Tuple[str, ...] = ("TODO", "WAITING")
 DEFAULT_DONE_KEYWORDS: Tuple[str, ...] = ("DONE",)
 MAX_HEADLINE_LEVEL = 20
+MAX_TAGS_PER_NODE = 50
+MAX_TAG_LENGTH = 64
+MAX_REPEATER_INTERVAL = 999
 
 # Fixed English 3-letter weekday abbreviations so Windows locale never emits
 # localized weekdays inside Org timestamps.
@@ -21,13 +25,14 @@ ENGLISH_WEEKDAYS: Tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "
 
 _HEADLINE_RE = re.compile(r"^(\*+)\s+(.*)$")
 _PRIORITY_RE = re.compile(r"^\[#([A-Za-z0-9])\]\s+(.*)$")
-_TAGS_RE = re.compile(r"^(.*?)\s+(:[A-Za-z0-9_@#%]+:(?:[A-Za-z0-9_@#%]+:)*)\s*$")
-_TAGS_ONLY_RE = re.compile(r"^(:[A-Za-z0-9_@#%]+:(?:[A-Za-z0-9_@#%]+:)*)$")
+_TAGS_RE = re.compile(r"^(.*?)\s+(:[\w@#%]+:(?:[\w@#%]+:)*)\s*$")
+_TAGS_ONLY_RE = re.compile(r"^(:[\w@#%]+:(?:[\w@#%]+:)*)$")
 _TODO_DIRECTIVE_RE = re.compile(r"^#\+(?:TODO|SEQ_TODO|TYP_TODO):\s*(.+)$", re.IGNORECASE)
 _TODO_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _PRIORITY_TOKEN_RE = re.compile(r"^[A-Za-z0-9]$")
-_TAG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@#%]+$")
+_TAG_TOKEN_RE = re.compile(r"^[\w@#%]+$")
 _TIME_TOKEN_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+_REPEATER_RE = re.compile(r"^(\+\+|\.\+|\+)([1-9]\d{0,2})([hdwmy])$")
 
 _PLANNING_KEY_RE = re.compile(r"(SCHEDULED|DEADLINE|CLOSED):")
 _TIMESTAMP_RE = re.compile(
@@ -91,8 +96,52 @@ def format_timestamp(
     return f"<{inner}>" if active else f"[{inner}]"
 
 
+def _extract_repeater(suffix: str) -> str:
+    """Extract the canonical repeater token (+1d, ++2w, .+1m) from a timestamp suffix."""
+    if not suffix:
+        return ""
+    for tok in suffix.split():
+        if _REPEATER_RE.match(tok):
+            return tok
+    return ""
+
+
+def _validate_repeater(val: Any) -> str:
+    """Validate an Org-mode repeater token like +1d, ++2w, or .+1m."""
+    if val is None:
+        return ""
+    raw = str(val)
+    if "\n" in raw or "\r" in raw:
+        raise ValueError("週期設定不可包含換行")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    m = _REPEATER_RE.match(cleaned)
+    if not m:
+        raise ValueError(f"週期格式不合法：{cleaned}")
+    interval = int(m.group(2))
+    if interval < 1 or interval > MAX_REPEATER_INTERVAL:
+        raise ValueError(f"週期數值必須介於 1 與 {MAX_REPEATER_INTERVAL} 之間")
+    return cleaned
+
+
+def _validate_suffix_tokens(suffix: str) -> None:
+    """Reject malformed repeater-like tokens in timestamp suffixes while keeping warning cookies."""
+    for tok in suffix.split():
+        if tok.startswith("+") or tok.startswith(".+"):
+            _validate_repeater(tok)
+
+
+def _merge_repeater_into_suffix(suffix: str, repeater: str) -> str:
+    """Replace any existing repeater in suffix while preserving non-repeater tokens (e.g. -2d)."""
+    kept = [tok for tok in suffix.split() if tok and not _REPEATER_RE.match(tok)]
+    if repeater:
+        return " ".join([repeater] + kept)
+    return " ".join(kept)
+
+
 def parse_timestamp(ts_text: str) -> Optional[Dict[str, str]]:
-    """Parse an Org timestamp string into {date, time, suffix, raw}."""
+    """Parse an Org timestamp string into {date, time, suffix, repeater, raw}."""
     m = _TIMESTAMP_RE.match(ts_text.strip())
     if not m:
         return None
@@ -107,6 +156,7 @@ def parse_timestamp(ts_text: str) -> Optional[Dict[str, str]]:
         "date": date_str,
         "time": time_str,
         "suffix": suffix,
+        "repeater": _extract_repeater(suffix),
         "raw": ts_text.strip(),
     }
 
@@ -141,16 +191,25 @@ def _validate_tags(raw_tags: Any) -> List[str]:
     if not isinstance(raw_tags, (list, tuple)):
         raise ValueError("tags 必須為清單")
     out: List[str] = []
+    seen = set()
     for item in raw_tags:
+        if item is None:
+            continue
         raw = str(item)
         if "\n" in raw or "\r" in raw:
             raise ValueError("標籤不可包含換行")
         cleaned = raw.strip()
         if not cleaned:
             continue
+        if len(cleaned) > MAX_TAG_LENGTH:
+            raise ValueError(f"單一標籤長度不可超過 {MAX_TAG_LENGTH} 字元")
         if not _TAG_TOKEN_RE.match(cleaned):
             raise ValueError(f"標籤格式不合法：{cleaned}")
-        out.append(cleaned)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) > MAX_TAGS_PER_NODE:
+                raise ValueError(f"標籤數量不可超過 {MAX_TAGS_PER_NODE} 個")
     return out
 
 
@@ -177,9 +236,21 @@ def _normalize_date_input(val: Any) -> Optional[Dict[str, str]]:
         suffix_raw = "" if val.get("suffix") is None else str(val.get("suffix"))
         if any(ch in suffix_raw for ch in ("\n", "\r", "<", ">", "[", "]")):
             raise ValueError("時間戳後綴包含不合法字元")
-        suffix = suffix_raw.strip()
+        suffix = " ".join(suffix_raw.split())
+        _validate_suffix_tokens(suffix)
+        if "repeater" in val:
+            repeater = _validate_repeater(val.get("repeater"))
+            suffix = _merge_repeater_into_suffix(suffix, repeater)
+        else:
+            repeater = _extract_repeater(suffix)
         raw = format_timestamp(date_str, time_str=time_str, suffix=suffix, active=True)
-        return {"date": date_str, "time": time_str, "suffix": suffix, "raw": raw}
+        return {
+            "date": date_str,
+            "time": time_str,
+            "suffix": suffix,
+            "repeater": repeater,
+            "raw": raw,
+        }
     if isinstance(val, str):
         if "\n" in val or "\r" in val:
             raise ValueError("日期不可包含換行")
@@ -192,11 +263,100 @@ def _normalize_date_input(val: Any) -> Optional[Dict[str, str]]:
                 tm = _TIME_TOKEN_RE.match(parsed["time"])
                 if not tm or not (0 <= int(tm.group(1)) <= 23 and 0 <= int(tm.group(2)) <= 59):
                     raise ValueError(f"時間格式不合法：{parsed['time']}")
+            _validate_suffix_tokens(parsed.get("suffix", ""))
             return parsed
         _dt.date.fromisoformat(s)
         raw = format_timestamp(s, active=True)
-        return {"date": s, "time": "", "suffix": "", "raw": raw}
+        return {"date": s, "time": "", "suffix": "", "repeater": "", "raw": raw}
     raise ValueError(f"Unsupported date value: {val!r}")
+
+
+def _add_interval(d: _dt.date, amount: int, unit: str) -> _dt.date:
+    """Shift a date forward by amount * unit with calendar month/year day clamping."""
+    try:
+        if unit == "h":
+            return d + _dt.timedelta(days=amount // 24)
+        if unit == "d":
+            return d + _dt.timedelta(days=amount)
+        if unit == "w":
+            return d + _dt.timedelta(weeks=amount)
+        if unit == "m":
+            total_months = (d.year * 12 + (d.month - 1)) + amount
+            new_year, month_zero = divmod(total_months, 12)
+            if new_year > _dt.MAXYEAR:
+                raise ValueError("計算後的日期超出有效年份範圍")
+            new_month = month_zero + 1
+            last_day = calendar.monthrange(new_year, new_month)[1]
+            return _dt.date(new_year, new_month, min(d.day, last_day))
+        if unit == "y":
+            new_year = d.year + amount
+            if new_year > _dt.MAXYEAR:
+                raise ValueError("計算後的日期超出有效年份範圍")
+            last_day = calendar.monthrange(new_year, d.month)[1]
+            return _dt.date(new_year, d.month, min(d.day, last_day))
+    except OverflowError as exc:
+        raise ValueError("計算後的日期超出有效年份範圍") from exc
+    raise ValueError(f"不支援的週期單位：{unit}")
+
+
+def advance_timestamp_repeater(
+    ts: Dict[str, str],
+    today: Optional[_dt.date] = None,
+) -> Dict[str, str]:
+    """Advance an Org timestamp dict according to its repeater (+, ++, .+) in O(1) time."""
+    base = _dt.date.fromisoformat(str(ts["date"]))
+    repeater = _validate_repeater(ts.get("repeater") or _extract_repeater(str(ts.get("suffix") or "")))
+    if not repeater:
+        raise ValueError("時間戳未包含週期設定")
+    m = _REPEATER_RE.match(repeater)
+    assert m is not None
+    mode, interval_str, unit = m.group(1), m.group(2), m.group(3)
+    interval = int(interval_str)
+    ref_today = today or _dt.date.today()
+
+    if mode == "+":
+        new_date = _add_interval(base, interval, unit)
+    elif mode == ".+":
+        new_date = _add_interval(ref_today, interval, unit)
+    else:  # mode == "++"
+        if base > ref_today:
+            new_date = _add_interval(base, interval, unit)
+        else:
+            if unit == "h":
+                delta_days = (ref_today - base).days + 1
+                k = max(1, (delta_days * 24 + interval - 1) // interval)
+                new_date = _add_interval(base, k * interval, unit)
+            elif unit == "d":
+                k = ((ref_today - base).days // interval) + 1
+                new_date = _add_interval(base, k * interval, unit)
+            elif unit == "w":
+                k = ((ref_today - base).days // (interval * 7)) + 1
+                new_date = _add_interval(base, k * interval, unit)
+            elif unit == "m":
+                m_diff = (ref_today.year * 12 + ref_today.month - 1) - (base.year * 12 + base.month - 1)
+                k = max(1, m_diff // interval)
+                new_date = _add_interval(base, k * interval, "m")
+                if new_date <= ref_today:
+                    new_date = _add_interval(base, (k + 1) * interval, "m")
+            else:  # unit == "y"
+                y_diff = ref_today.year - base.year
+                k = max(1, y_diff // interval)
+                new_date = _add_interval(base, k * interval, "y")
+                if new_date <= ref_today:
+                    new_date = _add_interval(base, (k + 1) * interval, "y")
+
+    time_str = str(ts.get("time") or "").strip()
+    raw_suffix = str(ts.get("suffix") or "").strip()
+    suffix = _merge_repeater_into_suffix(raw_suffix, repeater)
+    new_iso = new_date.isoformat()
+    raw = format_timestamp(new_iso, time_str=time_str, suffix=suffix, active=True)
+    return {
+        "date": new_iso,
+        "time": time_str,
+        "suffix": suffix,
+        "repeater": repeater,
+        "raw": raw,
+    }
 
 
 def _now_closed_timestamp(now: Optional[_dt.datetime] = None) -> str:
@@ -686,16 +846,6 @@ def update_node(
             raise ValueError("Node title cannot be empty")
         node.title = clean_title
 
-    if "todo" in fields:
-        new_todo = _validate_todo(fields["todo"])
-        was_done = node.todo in new_doc.done_keywords
-        is_done = new_todo in new_doc.done_keywords
-        node.todo = new_todo
-        if is_done and not was_done:
-            node.closed = _now_closed_timestamp(now)
-        elif not is_done and was_done:
-            node.closed = None
-
     if "priority" in fields:
         node.priority = _validate_priority(fields["priority"])
 
@@ -707,6 +857,33 @@ def update_node(
 
     if "deadline" in fields:
         node.deadline = _normalize_date_input(fields["deadline"])
+
+    if "todo" in fields:
+        new_todo = _validate_todo(fields["todo"])
+        was_done = node.todo in new_doc.done_keywords
+        is_done = new_todo in new_doc.done_keywords
+        has_repeater = bool(
+            (node.scheduled and node.scheduled.get("repeater"))
+            or (node.deadline and node.deadline.get("repeater"))
+        )
+        if is_done and not was_done and has_repeater:
+            ref_dt = now or _dt.datetime.now()
+            ref_today = ref_dt.date()
+            if node.scheduled and node.scheduled.get("repeater"):
+                node.scheduled = advance_timestamp_repeater(node.scheduled, today=ref_today)
+            if node.deadline and node.deadline.get("repeater"):
+                node.deadline = advance_timestamp_repeater(node.deadline, today=ref_today)
+            node.todo = new_doc.active_keywords[0] if new_doc.active_keywords else ""
+            node.closed = None
+            node.properties_lines = _upsert_property(
+                node.properties_lines, "LAST_REPEAT", _now_closed_timestamp(ref_dt)
+            )
+        else:
+            node.todo = new_todo
+            if is_done and not was_done:
+                node.closed = _now_closed_timestamp(now)
+            elif not is_done and was_done:
+                node.closed = None
 
     if "body" in fields:
         node.body = str(fields["body"] or "").replace("\r\n", "\n").replace("\r", "\n")
@@ -846,6 +1023,17 @@ def toggle_checklist_item(
     stats = get_checklist_stats(node.body)
     node.title = _update_title_cookies(node.title, stats["done"], stats["total"])
     return new_doc, node.id
+
+
+def _upsert_property(properties_lines: List[str], key: str, value: str) -> List[str]:
+    """Insert or update a single :KEY: VALUE entry inside a node's :PROPERTIES: drawer."""
+    existing_inner: List[str] = []
+    if len(properties_lines) >= 2:
+        existing_inner = list(properties_lines[1:-1])
+    prefix = f":{key}:"
+    filtered = [ln for ln in existing_inner if not ln.strip().startswith(prefix)]
+    filtered.append(f":{key}: {value}")
+    return [":PROPERTIES:"] + filtered + [":END:"]
 
 
 def _upsert_archive_properties(

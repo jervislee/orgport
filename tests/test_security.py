@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import http.client
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -25,7 +27,7 @@ sys.path.insert(0, str(ROOT / "orgport"))
 import build_zip as build_zip_mod  # noqa: E402
 from build_zip import build_portable_zip  # noqa: E402
 from app import OrgPortHTTPServer, create_server  # noqa: E402
-from org_parser import add_node, parse_org, update_node  # noqa: E402
+from org_parser import add_node, advance_timestamp_repeater, parse_org, update_node  # noqa: E402
 import storage as storage_mod  # noqa: E402
 from storage import (  # noqa: E402
     NotFoundError,
@@ -84,6 +86,58 @@ class TestOrgParserSecurity(unittest.TestCase):
                 add_node(doc, title="時間戳測試", scheduled=bad_ts)
             with self.assertRaises(ValueError):
                 update_node(doc, "n0", {"deadline": bad_ts})
+
+    def test_tag_and_repeater_dos_and_year_overflow_bounds(self) -> None:
+        doc = parse_org("* TODO 邊界測試\n")
+
+        # Tag DoS & injection bounds (51 tags, 65-char tag, forbidden chars)
+        for bad_tags in (
+            [f"t{i}" for i in range(51)],
+            ["a" * 65],
+            ["a:b"],
+            ["a b"],
+            ["a\nb"],
+            ["a<b"],
+            ["a>b"],
+            ["a*b"],
+            ["a/b"],
+        ):
+            with self.assertRaises(ValueError):
+                add_node(doc, title="標籤邊界", tags=bad_tags)
+            with self.assertRaises(ValueError):
+                update_node(doc, "n0", {"tags": bad_tags})
+
+        # Invalid repeaters & malformed suffix tokens
+        for bad_ts in (
+            {"date": "2026-12-05", "repeater": "+0d"},
+            {"date": "2026-12-05", "repeater": "+1000d"},
+            {"date": "2026-12-05", "repeater": "+1x"},
+            {"date": "2026-12-05", "repeater": "++1d]"},
+            {"date": "2026-12-05", "repeater": "+1d\n* Hack"},
+            {"date": "2026-12-05", "suffix": "++0d"},
+        ):
+            with self.assertRaises(ValueError):
+                add_node(doc, title="週期邊界", scheduled=bad_ts)
+            with self.assertRaises(ValueError):
+                update_node(doc, "n0", {"scheduled": bad_ts})
+
+        # O(1) ++ catch-up from 0001-01-01 completes rapidly
+        t0 = time.monotonic()
+        shifted = advance_timestamp_repeater(
+            {"date": "0001-01-01", "repeater": "++1d"},
+            today=dt.date(2026, 12, 6),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(shifted["date"], "2026-12-07")
+        self.assertLess(elapsed, 0.5)
+
+        # Year overflow (> 9999) raises ValueError cleanly across h/d/w/m/y
+        for rep in ("+24h", "+1d", "+1w", "+1m", "+1y"):
+            with self.assertRaises(ValueError):
+                advance_timestamp_repeater(
+                    {"date": "9999-12-31", "repeater": rep},
+                    today=dt.date(2026, 12, 6),
+                )
 
 
 class TestOrgStorageSecurity(unittest.TestCase):
@@ -173,7 +227,7 @@ class TestOrgStorageSecurity(unittest.TestCase):
 
         outside_org = outside_dir / "secret.org"
         outside_org.write_text(
-            "#+TITLE: Secret\n* TODO secret_marker_sym\nSCHEDULED: <2026-12-05 Sat>\n",
+            "#+TITLE: Secret\n* TODO secret_marker_sym :sym_secret_tag:\nSCHEDULED: <2026-12-05 Sat>\n",
             encoding="utf-8",
         )
         outside_png = outside_dir / "secret.png"
@@ -202,6 +256,7 @@ class TestOrgStorageSecurity(unittest.TestCase):
         }
         self.assertNotIn("evil_link.org", agenda_files)
         self.assertEqual(store.search("secret_marker_sym"), [])
+        self.assertNotIn("sym_secret_tag", store.list_tags())
 
         # Direct operations on symlinked .org files must raise ValidationError
         with self.assertRaises(ValidationError):
@@ -428,6 +483,79 @@ class TestOrgPortHTTPSecurity(unittest.TestCase):
         )
         self.assertEqual(st, 400)
 
+        # 6. Tag & repeater DoS/injection bounds and year-overflow -> 400 (never 500)
+        for bad_tags in (
+            [f"t{i}" for i in range(51)],
+            ["a" * 65],
+            ["a:b"],
+            ["a b"],
+            ["a\nb"],
+            ["a<b"],
+            ["a>b"],
+            ["a*b"],
+            ["a/b"],
+        ):
+            st, _, _ = self._json(
+                "PATCH",
+                "/api/files/inbox.org/nodes/n0",
+                {"tags": bad_tags, "etag": inbox_doc["etag"]},
+            )
+            self.assertEqual(st, 400, f"Expected 400 for tags={bad_tags!r}")
+
+        for bad_sched in (
+            {"date": "2026-12-05", "repeater": "+0d"},
+            {"date": "2026-12-05", "repeater": "+1000d"},
+            {"date": "2026-12-05", "repeater": "+1x"},
+            {"date": "2026-12-05", "repeater": "++1d]"},
+            {"date": "2026-12-05", "repeater": "+1d\n* Hack"},
+            {"date": "2026-12-05", "suffix": "++0d"},
+        ):
+            st, _, _ = self._json(
+                "PATCH",
+                "/api/files/inbox.org/nodes/n0",
+                {"scheduled": bad_sched, "etag": inbox_doc["etag"]},
+            )
+            self.assertEqual(st, 400, f"Expected 400 for scheduled={bad_sched!r}")
+
+        for overflow_rep in ("+1d", "+1w", "+1m", "+1y"):
+            st, _, _ = self._json(
+                "PATCH",
+                "/api/files/inbox.org/nodes/n0",
+                {
+                    "scheduled": {"date": "9999-12-31", "repeater": overflow_rep},
+                    "todo": "DONE",
+                    "etag": inbox_doc["etag"],
+                },
+            )
+            self.assertEqual(st, 400, f"Expected 400 on year overflow for {overflow_rep}")
+
+        # 7. GET /api/tags Host allowlist & archive.org exclusion
+        st, _ = self._raw_http_with_host("GET", "/api/tags", "evil.com:8765")
+        self.assertEqual(st, 403)
+        st, _ = self._raw_http_with_host("GET", "/api/tags", f"127.0.0.1:{srv_port}")
+        self.assertEqual(st, 200)
+
+        st, add_arch_doc, _ = self._json(
+            "POST",
+            "/api/files/inbox.org/nodes",
+            {
+                "title": "封存標籤隔離",
+                "todo": "DONE",
+                "tags": ["arch_sec_only"],
+                "etag": inbox_doc["etag"],
+            },
+        )
+        self.assertEqual(st, 201)
+        st, _, _ = self._json(
+            "POST",
+            f"/api/files/inbox.org/nodes/{add_arch_doc['active_node_id']}/action",
+            {"action": "archive", "etag": add_arch_doc["etag"]},
+        )
+        self.assertEqual(st, 200)
+        st, tags_payload, _ = self._json("GET", "/api/tags")
+        self.assertEqual(st, 200)
+        self.assertNotIn("arch_sec_only", tags_payload["tags"])
+
     def test_security_headers_and_server_header(self) -> None:
         expected_csp = (
             "default-src 'self'; img-src 'self' data:; style-src 'self'; "
@@ -496,8 +624,10 @@ class TestOrgPortHTTPSecurity(unittest.TestCase):
             self.assertEqual(st, 201)
             asset_url = json.loads(raw_asset.decode("utf-8"))["url"]
 
-            # Unauthenticated GET /api/files and /assets/<name> -> 401
+            # Unauthenticated GET /api/files, /api/tags, and /assets/<name> -> 401
             st, _, _ = self._request("GET", "/api/files", base_url=auth_url)
+            self.assertEqual(st, 401)
+            st, _, _ = self._request("GET", "/api/tags", base_url=auth_url)
             self.assertEqual(st, 401)
             st, _, _ = self._request("GET", asset_url, base_url=auth_url)
             self.assertEqual(st, 401)
@@ -506,6 +636,13 @@ class TestOrgPortHTTPSecurity(unittest.TestCase):
             st, _, _ = self._request(
                 "GET",
                 "/api/files",
+                headers={"Authorization": "Bearer wrong"},
+                base_url=auth_url,
+            )
+            self.assertEqual(st, 401)
+            st, _, _ = self._request(
+                "GET",
+                "/api/tags",
                 headers={"Authorization": "Bearer wrong"},
                 base_url=auth_url,
             )
@@ -523,6 +660,20 @@ class TestOrgPortHTTPSecurity(unittest.TestCase):
                 "GET",
                 "/api/files",
                 headers={"Authorization": "Bearer secret123"},
+                base_url=auth_url,
+            )
+            self.assertEqual(st, 200)
+            st, _, _ = self._request(
+                "GET",
+                "/api/tags",
+                headers={"Authorization": "Bearer secret123"},
+                base_url=auth_url,
+            )
+            self.assertEqual(st, 200)
+            st, _, _ = self._request(
+                "GET",
+                "/api/tags",
+                headers={"X-OrgPort-Token": "secret123"},
                 base_url=auth_url,
             )
             self.assertEqual(st, 200)

@@ -130,6 +130,28 @@
           <button type="button" class="chip-btn" data-offset="1">明天</button>
           <button type="button" class="chip-btn" data-offset="next-monday">下週一</button>
         </div>
+        <div class="repeat-row">
+          <span class="repeat-label">重複</span>
+          <select id="input-scheduled-repeat-type" class="repeat-select" aria-label="排程重複類型">
+            <option value="">不重複</option>
+            <option value="+">標準 +（依原排程）</option>
+            <option value="++">追趕 ++（跳過逾期）</option>
+            <option value=".+">重算 .+（依完成日）</option>
+          </select>
+          <input id="input-scheduled-repeat-val" class="repeat-val" type="number" min="1" max="999" value="1" aria-label="排程重複間隔">
+          <select id="input-scheduled-repeat-unit" class="repeat-unit" aria-label="排程重複單位">
+            <option value="d">天</option>
+            <option value="w">週</option>
+            <option value="m">月</option>
+            <option value="y">年</option>
+          </select>
+        </div>
+        <div class="quick-repeats" data-target="scheduled">
+          <button type="button" class="chip-btn" data-repeat="+1d">每天</button>
+          <button type="button" class="chip-btn" data-repeat="+1w">每週</button>
+          <button type="button" class="chip-btn" data-repeat="+1m">每月</button>
+          <button type="button" class="chip-btn" data-repeat="+1y">每年</button>
+        </div>
       </div>
       <div class="date-field">
         <label for="input-deadline">DEADLINE（截止日）</label>
@@ -142,10 +164,56 @@
           <button type="button" class="chip-btn" data-offset="1">明天</button>
           <button type="button" class="chip-btn" data-offset="next-monday">下週一</button>
         </div>
+        <div class="repeat-row">
+          <span class="repeat-label">重複</span>
+          <select id="input-deadline-repeat-type" class="repeat-select" aria-label="期限重複類型">
+            <option value="">不重複</option>
+            <option value="+">標準 +（依原期限）</option>
+            <option value="++">追趕 ++（跳過逾期）</option>
+            <option value=".+">重算 .+（依完成日）</option>
+          </select>
+          <input id="input-deadline-repeat-val" class="repeat-val" type="number" min="1" max="999" value="1" aria-label="期限重複間隔">
+          <select id="input-deadline-repeat-unit" class="repeat-unit" aria-label="期限重複單位">
+            <option value="d">天</option>
+            <option value="w">週</option>
+            <option value="m">月</option>
+            <option value="y">年</option>
+          </select>
+        </div>
+        <div class="quick-repeats" data-target="deadline">
+          <button type="button" class="chip-btn" data-repeat="+1d">每天</button>
+          <button type="button" class="chip-btn" data-repeat="+1w">每週</button>
+          <button type="button" class="chip-btn" data-repeat="+1m">每月</button>
+          <button type="button" class="chip-btn" data-repeat="+1y">每年</button>
+        </div>
       </div>
     </div>
     <div class="popover-footer">
       <button id="btn-save-dates" type="button" class="btn btn-primary btn-sm">套用日期</button>
+    </div>
+  </div>
+
+  <!-- Tag Editor Popover -->
+  <div id="tag-popover" class="popover hidden" role="dialog" aria-label="編輯標籤">
+    <div class="popover-header">
+      <strong id="tag-popover-title">編輯標籤（Tags）</strong>
+      <button id="btn-close-tag-popover" class="icon-btn" aria-label="關閉">✕</button>
+    </div>
+    <div class="popover-body">
+      <div class="date-field">
+        <label for="input-tags">標籤清單（逗號、空白或冒號分隔，支援中英文）</label>
+        <div class="date-row">
+          <input id="input-tags" class="tag-input" type="text" placeholder="例如：工作, urgent, 重要">
+          <button id="btn-clear-tags" type="button" class="btn btn-ghost btn-xs">清除</button>
+        </div>
+      </div>
+      <div id="tag-suggestions-wrap" class="tag-suggestions-wrap">
+        <div class="tag-suggestions-label">快速點選既有標籤</div>
+        <div id="tag-suggestions" class="tag-chips"></div>
+      </div>
+    </div>
+    <div class="popover-footer">
+      <button id="btn-save-tags" type="button" class="btn btn-primary btn-sm">套用標籤</button>
     </div>
   </div>
 
@@ -177,6 +245,13 @@
           <div class="form-group">
             <label for="capture-scheduled">排程日（選填）</label>
             <input id="capture-scheduled" type="date">
+            <select id="capture-scheduled-repeat" class="capture-repeat-select" aria-label="快速收件排程重複">
+              <option value="">不重複</option>
+              <option value="+1d">每天重複 (+1d)</option>
+              <option value="+1w">每週重複 (+1w)</option>
+              <option value="+1m">每月重複 (+1m)</option>
+              <option value="+1y">每年重複 (+1y)</option>
+            </select>
           </div>
         </div>
         <div id="capture-newfile-row" class="form-group capture-newfile-row hidden">
@@ -276,6 +351,7 @@
             <tr><td><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></td><td>同層向上 / 向下移動子樹</td></tr>
             <tr><td><kbd>Alt</kbd> + <kbd>Enter</kbd></td><td>在下方新增同層事項</td></tr>
             <tr><td><kbd>e</kbd></td><td>編輯選中項目的筆記內容</td></tr>
+            <tr><td><kbd>t</kbd></td><td>編輯選中項目的標籤（Tags，<kbd>Enter</kbd> 套用）</td></tr>
             <tr><td><kbd>s</kbd></td><td>設定選中項目的排程日期（SCHEDULED，<kbd>Enter</kbd> 套用）</td></tr>
             <tr><td><kbd>d</kbd></td><td>設定選中項目的截止日期（DEADLINE，<kbd>Enter</kbd> 套用）</td></tr>
             <tr><td><kbd>m</kbd></td><td>移動 / Reorg 選中項目至其他檔案或項目</td></tr>

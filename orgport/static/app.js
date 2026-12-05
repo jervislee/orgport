@@ -22,6 +22,8 @@
     editingBodyId: null,
     rawDirty: false,
     dateTarget: null, // { filename, nodeId, scheduled, deadline }
+    tagTarget: null, // { filename, nodeId }
+    tagSuggestions: [],
     imageInsertTarget: null, // { textarea, onAfterInsert }
     searchSelectedIdx: 0,
     searchResults: [],
@@ -53,7 +55,16 @@
   const elRawEditor = $("#raw-editor");
   const elDatePopover = $("#date-popover");
   const elInputScheduled = $("#input-scheduled");
+  const elInputScheduledRepeatType = $("#input-scheduled-repeat-type");
+  const elInputScheduledRepeatVal = $("#input-scheduled-repeat-val");
+  const elInputScheduledRepeatUnit = $("#input-scheduled-repeat-unit");
   const elInputDeadline = $("#input-deadline");
+  const elInputDeadlineRepeatType = $("#input-deadline-repeat-type");
+  const elInputDeadlineRepeatVal = $("#input-deadline-repeat-val");
+  const elInputDeadlineRepeatUnit = $("#input-deadline-repeat-unit");
+  const elTagPopover = $("#tag-popover");
+  const elInputTags = $("#input-tags");
+  const elTagSuggestions = $("#tag-suggestions");
   const elHiddenImgInput = $("#hidden-image-input");
   const elToastContainer = $("#toast-container");
 
@@ -168,6 +179,7 @@
   function isAnyOverlayOpen() {
     if (!$("#lightbox-modal").classList.contains("hidden")) return true;
     if (!elDatePopover.classList.contains("hidden")) return true;
+    if (!elTagPopover.classList.contains("hidden")) return true;
     return Array.from(document.querySelectorAll(".modal-backdrop")).some(
       (m) => !m.classList.contains("hidden")
     );
@@ -256,6 +268,39 @@
         visibleItems[0];
       selectAgendaItem(matched, true);
     }
+  }
+
+  function findAgendaItemByKey(agendaKey) {
+    const ag = state.agenda;
+    if (!ag || !agendaKey) return null;
+    for (const secKey of ["overdue", "today", "upcoming", "waiting", "unscheduled"]) {
+      const items = ag[secKey] || [];
+      for (const item of items) {
+        if (`${item.filename}::${item.node_id}` === agendaKey) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
+  function notifyIfRepeaterAdvanced(prevNode, targetDone, updatedDoc, nodeId) {
+    if (!prevNode || !updatedDoc || !Array.isArray(updatedDoc.nodes)) return;
+    const hadRepeater = Boolean(
+      (prevNode.scheduled && prevNode.scheduled.repeater) ||
+      (prevNode.deadline && prevNode.deadline.repeater)
+    );
+    if (!hadRepeater) return;
+    const doneKeywords = updatedDoc.done_keywords || ["DONE"];
+    if (!doneKeywords.includes(targetDone)) return;
+    const updatedNode = updatedDoc.nodes.find((n) => n.id === nodeId);
+    if (!updatedNode || doneKeywords.includes(updatedNode.todo)) return;
+    const nextDate = updatedNode.scheduled?.date || updatedNode.deadline?.date || "";
+    showToast(
+      nextDate
+        ? `已完成本次重複項目，日期已推進至 ${nextDate}`
+        : "已完成本次重複項目，日期已推進"
+    );
   }
 
   function nextTodoState(current, doc) {
@@ -763,10 +808,11 @@
     badge.onclick = async (e) => {
       e.stopPropagation();
       const next = nextTodoState(item.todo);
-      await apiFetch(
+      const res = await apiFetch(
         `/api/files/${encodeURIComponent(item.filename)}/nodes/${encodeURIComponent(item.node_id)}`,
         { method: "PATCH", json: { todo: next } }
       );
+      notifyIfRepeaterAdvanced(item, next, res, item.node_id);
       await Promise.all([loadAgenda(), refreshSidebarFiles()]);
     };
     li.appendChild(badge);
@@ -797,8 +843,13 @@
 
     (item.tags || []).forEach((tag) => {
       const tg = document.createElement("span");
-      tg.className = "tag-pill";
+      tg.className = "tag-pill editable";
       tg.textContent = `:${tag}:`;
+      tg.title = "點擊編輯標籤 (t)";
+      tg.onclick = (e) => {
+        e.stopPropagation();
+        openTagPopover(tg, item.filename, item.node_id, item.tags || []);
+      };
       titleLine.appendChild(tg);
     });
 
@@ -816,14 +867,14 @@
     const today = todayIso();
     if (item.scheduled) {
       datesDiv.appendChild(
-        createDatePill("排程", item.scheduled.date, today, (anchor) =>
+        createDatePill("排程", item.scheduled, today, (anchor) =>
           openDatePopover(anchor, item.filename, item.node_id, item.scheduled, item.deadline)
         )
       );
     }
     if (item.deadline) {
       datesDiv.appendChild(
-        createDatePill("期限", item.deadline.date, today, (anchor) =>
+        createDatePill("期限", item.deadline, today, (anchor) =>
           openDatePopover(anchor, item.filename, item.node_id, item.scheduled, item.deadline, "deadline")
         )
       );
@@ -843,13 +894,21 @@
     return li;
   }
 
-  function createDatePill(label, dateStr, today, onClick) {
+  function createDatePill(label, dateVal, today, onClick) {
+    const dateStr = typeof dateVal === "string" ? dateVal : (dateVal?.date || "");
+    const repeater = typeof dateVal === "object" && dateVal ? (dateVal.repeater || "") : "";
     const btn = document.createElement("button");
     btn.className = "date-pill";
     if (dateStr < today) btn.classList.add("is-overdue");
     else if (dateStr === today) btn.classList.add("is-today");
-    btn.textContent = `${label} ${dateStr}`;
-    btn.title = "點擊調整排程或期限";
+    btn.appendChild(document.createTextNode(`${label} ${dateStr}`));
+    if (repeater) {
+      const repSpan = document.createElement("span");
+      repSpan.className = "repeat-badge";
+      repSpan.textContent = `↻ ${repeater}`;
+      btn.appendChild(repSpan);
+    }
+    btn.title = repeater ? `點擊調整排程或期限（週期 ${repeater}）` : "點擊調整排程或期限";
     btn.onclick = (e) => {
       e.stopPropagation();
       onClick(btn);
@@ -970,7 +1029,8 @@
     badge.onclick = async (e) => {
       e.stopPropagation();
       const next = nextTodoState(node.todo, doc);
-      await patchNode(state.currentFile, node.id, { todo: next });
+      const res = await patchNode(state.currentFile, node.id, { todo: next });
+      notifyIfRepeaterAdvanced(node, next, res, node.id);
     };
     headRow.appendChild(badge);
 
@@ -1039,8 +1099,13 @@
 
       (node.tags || []).forEach((tag) => {
         const tg = document.createElement("span");
-        tg.className = "tag-pill";
+        tg.className = "tag-pill editable";
         tg.textContent = `:${tag}:`;
+        tg.title = "點擊編輯標籤 (t)";
+        tg.onclick = (e) => {
+          e.stopPropagation();
+          openTagPopover(tg, state.currentFile, node.id, node.tags || []);
+        };
         titleWrap.appendChild(tg);
       });
     }
@@ -1052,14 +1117,14 @@
     datesDiv.className = "node-dates";
     if (node.scheduled) {
       datesDiv.appendChild(
-        createDatePill("排程", node.scheduled.date, today, (anchor) =>
+        createDatePill("排程", node.scheduled, today, (anchor) =>
           openDatePopover(anchor, state.currentFile, node.id, node.scheduled, node.deadline)
         )
       );
     }
     if (node.deadline) {
       datesDiv.appendChild(
-        createDatePill("期限", node.deadline.date, today, (anchor) =>
+        createDatePill("期限", node.deadline, today, (anchor) =>
           openDatePopover(anchor, state.currentFile, node.id, node.scheduled, node.deadline, "deadline")
         )
       );
@@ -1088,6 +1153,12 @@
       "設定排程 (s) / 期限 (d)",
       (btn) => openDatePopover(btn, state.currentFile, node.id, node.scheduled, node.deadline),
       "date"
+    );
+    addActBtn(
+      "🏷️",
+      "編輯標籤 (t)",
+      (btn) => openTagPopover(btn, state.currentFile, node.id, node.tags || []),
+      "tags"
     );
     addActBtn("📝", "編輯筆記 / 貼上圖片 (e)", () => startEditBody(node.id));
     addActBtn("↳", "新增子項目", async () => {
@@ -1250,6 +1321,7 @@
       renderOutlineView();
     }
     await refreshSidebarFiles();
+    return res;
   }
 
   async function runNodeAction(filename, nodeId, actionPayload) {
@@ -1348,19 +1420,89 @@
     }
   }
 
-  // --- Date Popover ---
+  // --- Date & Tag Popovers ---
+
+  function positionPopover(popoverEl, anchorEl) {
+    popoverEl.classList.remove("hidden");
+    const rect = anchorEl.getBoundingClientRect();
+    const popW = popoverEl.offsetWidth || 324;
+    const popH = popoverEl.offsetHeight || 280;
+    const left = Math.min(window.innerWidth - popW - 12, Math.max(12, rect.left));
+    const top = Math.min(window.innerHeight - popH - 12, Math.max(12, rect.bottom + 6));
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${top}px`;
+  }
+
+  function getRepeatEls(kind) {
+    if (kind === "deadline") {
+      return {
+        dateEl: elInputDeadline,
+        typeEl: elInputDeadlineRepeatType,
+        valEl: elInputDeadlineRepeatVal,
+        unitEl: elInputDeadlineRepeatUnit,
+      };
+    }
+    return {
+      dateEl: elInputScheduled,
+      typeEl: elInputScheduledRepeatType,
+      valEl: elInputScheduledRepeatVal,
+      unitEl: elInputScheduledRepeatUnit,
+    };
+  }
+
+  function parseRepeaterToken(repeater) {
+    const m = String(repeater || "").trim().match(/^(\+\+|\.\+|\+)([1-9]\d{0,2})([hdwmy])$/);
+    if (!m) {
+      return { type: "", val: "1", unit: "d" };
+    }
+    return { type: m[1], val: m[2], unit: m[3] };
+  }
+
+  function syncRepeatControls(kind, autoFillDate = false) {
+    const { dateEl, typeEl, valEl, unitEl } = getRepeatEls(kind);
+    const hasRepeat = Boolean(typeEl.value);
+    valEl.disabled = !hasRepeat;
+    unitEl.disabled = !hasRepeat;
+    if (hasRepeat && autoFillDate && !dateEl.value) {
+      dateEl.value = todayIso();
+    }
+    const curToken = hasRepeat ? `${typeEl.value}${valEl.value}${unitEl.value}` : "";
+    elDatePopover
+      .querySelectorAll(`.quick-repeats[data-target="${kind}"] .chip-btn`)
+      .forEach((chip) => {
+        chip.classList.toggle("active", Boolean(curToken && chip.dataset.repeat === curToken));
+      });
+  }
+
+  function setDateRepeatInputs(kind, repeater) {
+    const { typeEl, valEl, unitEl } = getRepeatEls(kind);
+    const parsed = parseRepeaterToken(repeater);
+    typeEl.value = parsed.type;
+    valEl.value = parsed.val;
+    if (parsed.unit && !Array.from(unitEl.options).some((o) => o.value === parsed.unit)) {
+      const opt = document.createElement("option");
+      opt.value = parsed.unit;
+      opt.textContent = parsed.unit === "h" ? "時" : parsed.unit;
+      unitEl.appendChild(opt);
+    }
+    unitEl.value = parsed.unit || "d";
+    syncRepeatControls(kind, false);
+  }
 
   function openDatePopover(anchorEl, filename, nodeId, scheduled, deadline, focusField = "scheduled") {
-    state.dateTarget = { filename, nodeId };
+    closeTagPopover();
+    state.dateTarget = {
+      filename,
+      nodeId,
+      scheduled: scheduled || null,
+      deadline: deadline || null,
+    };
     elInputScheduled.value = scheduled?.date || "";
     elInputDeadline.value = deadline?.date || "";
+    setDateRepeatInputs("scheduled", scheduled?.repeater || "");
+    setDateRepeatInputs("deadline", deadline?.repeater || "");
 
-    const rect = anchorEl.getBoundingClientRect();
-    elDatePopover.classList.remove("hidden");
-    const left = Math.min(window.innerWidth - 296, Math.max(12, rect.left));
-    const top = Math.min(window.innerHeight - 280, rect.bottom + 6);
-    elDatePopover.style.left = `${left}px`;
-    elDatePopover.style.top = `${top}px`;
+    positionPopover(elDatePopover, anchorEl);
     requestAnimationFrame(() => {
       const targetInput = focusField === "deadline" ? elInputDeadline : elInputScheduled;
       targetInput.focus();
@@ -1379,8 +1521,11 @@
   elDatePopover.querySelectorAll("[data-clear]").forEach((btn) => {
     btn.onclick = () => {
       const target = btn.dataset.clear;
-      if (target === "scheduled") elInputScheduled.value = "";
-      if (target === "deadline") elInputDeadline.value = "";
+      if (target === "scheduled" || target === "deadline") {
+        const { dateEl } = getRepeatEls(target);
+        dateEl.value = "";
+        setDateRepeatInputs(target, "");
+      }
     };
   });
   elDatePopover.querySelectorAll(".quick-dates").forEach((group) => {
@@ -1393,13 +1538,73 @@
       };
     });
   });
+  elDatePopover.querySelectorAll(".quick-repeats").forEach((group) => {
+    const target = group.dataset.target;
+    group.querySelectorAll(".chip-btn").forEach((chip) => {
+      chip.onclick = () => {
+        const { dateEl, typeEl, valEl, unitEl } = getRepeatEls(target);
+        const curToken = typeEl.value ? `${typeEl.value}${valEl.value}${unitEl.value}` : "";
+        if (curToken === chip.dataset.repeat) {
+          setDateRepeatInputs(target, "");
+        } else {
+          setDateRepeatInputs(target, chip.dataset.repeat || "");
+          if (!dateEl.value) dateEl.value = todayIso();
+        }
+      };
+    });
+  });
+
+  ["scheduled", "deadline"].forEach((kind) => {
+    const { typeEl, valEl, unitEl } = getRepeatEls(kind);
+    typeEl.addEventListener("change", () => syncRepeatControls(kind, true));
+    valEl.addEventListener("input", () => syncRepeatControls(kind, false));
+    unitEl.addEventListener("change", () => syncRepeatControls(kind, false));
+  });
+
+  function buildTimestampPayload(kind, origObj) {
+    const { dateEl, typeEl, valEl, unitEl } = getRepeatEls(kind);
+    const dateStr = dateEl.value.trim();
+    if (!dateStr) return { ok: true, value: null };
+
+    const repType = typeEl.value;
+    let repeater = "";
+    if (repType) {
+      const valNum = Number(valEl.value);
+      if (!Number.isInteger(valNum) || valNum < 1 || valNum > 999) {
+        return { ok: false, error: "重複間隔必須為 1 到 999 的整數" };
+      }
+      repeater = `${repType}${valNum}${unitEl.value}`;
+    }
+
+    return {
+      ok: true,
+      value: {
+        date: dateStr,
+        time: origObj?.time || "",
+        suffix: origObj?.suffix || "",
+        repeater,
+      },
+    };
+  }
 
   async function applyDatePopover() {
     if (!state.dateTarget) return;
-    const { filename, nodeId } = state.dateTarget;
+    const { filename, nodeId, scheduled, deadline } = state.dateTarget;
+    const schedBuilt = buildTimestampPayload("scheduled", scheduled);
+    if (!schedBuilt.ok) {
+      showToast(schedBuilt.error, { error: true });
+      elInputScheduledRepeatVal.focus();
+      return;
+    }
+    const deadBuilt = buildTimestampPayload("deadline", deadline);
+    if (!deadBuilt.ok) {
+      showToast(deadBuilt.error, { error: true });
+      elInputDeadlineRepeatVal.focus();
+      return;
+    }
     const payload = {
-      scheduled: elInputScheduled.value || null,
-      deadline: elInputDeadline.value || null,
+      scheduled: schedBuilt.value,
+      deadline: deadBuilt.value,
     };
     closeDatePopover();
     await patchNode(filename, nodeId, payload);
@@ -1407,7 +1612,16 @@
   }
 
   $("#btn-save-dates").onclick = applyDatePopover;
-  [elInputScheduled, elInputDeadline].forEach((inp) => {
+  [
+    elInputScheduled,
+    elInputScheduledRepeatType,
+    elInputScheduledRepeatVal,
+    elInputScheduledRepeatUnit,
+    elInputDeadline,
+    elInputDeadlineRepeatType,
+    elInputDeadlineRepeatVal,
+    elInputDeadlineRepeatUnit,
+  ].forEach((inp) => {
     inp.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter") {
@@ -1415,6 +1629,119 @@
         applyDatePopover();
       }
     });
+  });
+
+  // --- Tag Popover ---
+
+  function parseTagsInput(raw) {
+    const parts = String(raw || "")
+      .split(/[\s,:：]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    for (const part of parts) {
+      if (!seen.has(part)) {
+        seen.add(part);
+        out.push(part);
+      }
+    }
+    return out;
+  }
+
+  function renderTagSuggestions() {
+    elTagSuggestions.innerHTML = "";
+    const activeSet = new Set(parseTagsInput(elInputTags.value));
+    const merged = Array.from(new Set([...(state.tagSuggestions || []), ...activeSet])).sort((a, b) =>
+      a.toLowerCase().localeCompare(b.toLowerCase())
+    );
+    if (merged.length === 0) {
+      const hint = document.createElement("span");
+      hint.className = "form-hint";
+      hint.textContent = "尚無既有標籤";
+      elTagSuggestions.appendChild(hint);
+      return;
+    }
+    merged.forEach((tag) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `chip-btn ${activeSet.has(tag) ? "active" : ""}`;
+      chip.textContent = `:${tag}:`;
+      chip.onclick = (e) => {
+        e.stopPropagation();
+        const cur = parseTagsInput(elInputTags.value);
+        const idx = cur.indexOf(tag);
+        if (idx >= 0) cur.splice(idx, 1);
+        else cur.push(tag);
+        elInputTags.value = cur.join(", ");
+        renderTagSuggestions();
+        elInputTags.focus();
+      };
+      elTagSuggestions.appendChild(chip);
+    });
+  }
+
+  async function openTagPopover(anchorEl, filename, nodeId, currentTags) {
+    closeDatePopover();
+    state.tagTarget = { filename, nodeId };
+    const initialTags = Array.isArray(currentTags) ? currentTags : [];
+    elInputTags.value = initialTags.join(", ");
+
+    const localTags = new Set(initialTags);
+    (state.doc?.nodes || []).forEach((n) => {
+      (n.tags || []).forEach((t) => localTags.add(t));
+    });
+    state.tagSuggestions = Array.from(localTags);
+    renderTagSuggestions();
+    positionPopover(elTagPopover, anchorEl);
+    requestAnimationFrame(() => {
+      elInputTags.focus();
+      elInputTags.select();
+    });
+
+    try {
+      const data = await apiFetch("/api/tags");
+      if (!state.tagTarget || state.tagTarget.nodeId !== nodeId || state.tagTarget.filename !== filename) {
+        return;
+      }
+      state.tagSuggestions = Array.from(new Set([...(data.tags || []), ...initialTags]));
+      renderTagSuggestions();
+    } catch {
+      // Keep local suggestions if /api/tags fetch fails
+    }
+  }
+
+  function closeTagPopover() {
+    if (document.activeElement && elTagPopover.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    elTagPopover.classList.add("hidden");
+    state.tagTarget = null;
+  }
+
+  async function applyTagPopover() {
+    if (!state.tagTarget) return;
+    const { filename, nodeId } = state.tagTarget;
+    const tags = parseTagsInput(elInputTags.value);
+    await patchNode(filename, nodeId, { tags });
+    closeTagPopover();
+    if (state.mode === "agenda") await loadAgenda();
+  }
+
+  $("#btn-close-tag-popover").onclick = closeTagPopover;
+  $("#btn-clear-tags").onclick = () => {
+    elInputTags.value = "";
+    renderTagSuggestions();
+    elInputTags.focus();
+  };
+  $("#btn-save-tags").onclick = applyTagPopover;
+  elInputTags.addEventListener("input", renderTagSuggestions);
+  elInputTags.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      applyTagPopover();
+    }
   });
 
   // --- Modals (Capture, New File, Search, Shortcuts, Lightbox) ---
@@ -1526,6 +1853,7 @@
     $("#capture-title").value = "";
     $("#capture-todo").value = "TODO";
     $("#capture-scheduled").value = "";
+    $("#capture-scheduled-repeat").value = "";
     $("#capture-body").value = "";
     requestAnimationFrame(() => $("#capture-title").focus());
   }
@@ -1533,6 +1861,11 @@
   const elCaptureBody = $("#capture-body");
   bindImagePasteAndDrop(elCaptureBody);
   $("#btn-capture-img").onclick = () => triggerImagePicker(elCaptureBody);
+  $("#capture-scheduled-repeat").addEventListener("change", () => {
+    if ($("#capture-scheduled-repeat").value && !$("#capture-scheduled").value) {
+      $("#capture-scheduled").value = todayIso();
+    }
+  });
   $("#capture-file").addEventListener("change", () => {
     updateCaptureNewFileUI();
     if ($("#capture-file").value === CAPTURE_NEW_FILE_VALUE) {
@@ -1555,13 +1888,18 @@
       }
       filename = newName;
     }
+    const schedDate = $("#capture-scheduled").value;
+    const schedRepeat = $("#capture-scheduled-repeat").value;
+    const scheduledPayload = schedRepeat
+      ? { date: schedDate || todayIso(), repeater: schedRepeat }
+      : (schedDate || null);
     const res = await apiFetch("/api/capture", {
       method: "POST",
       json: {
         title,
         todo: $("#capture-todo").value,
         filename,
-        scheduled: $("#capture-scheduled").value || null,
+        scheduled: scheduledPayload,
         body: elCaptureBody.value,
       },
     });
@@ -1967,11 +2305,20 @@
   $("#btn-close-sidebar").onclick = closeMobileSidebar;
   elSidebarBackdrop.onclick = closeMobileSidebar;
 
+  // Prevent re-rendered buttons inside popovers from triggering document outside-click close
+  elDatePopover.addEventListener("click", (e) => e.stopPropagation());
+  elTagPopover.addEventListener("click", (e) => e.stopPropagation());
+
   // Close popover on outside click
   document.addEventListener("click", (e) => {
     if (!elDatePopover.classList.contains("hidden")) {
       if (!elDatePopover.contains(e.target) && !e.target.closest(".date-pill, .node-actions")) {
         closeDatePopover();
+      }
+    }
+    if (!elTagPopover.classList.contains("hidden")) {
+      if (!elTagPopover.contains(e.target) && !e.target.closest('.tag-pill, [data-action="tags"]')) {
+        closeTagPopover();
       }
     }
   });
@@ -1988,6 +2335,10 @@
       }
       if (!elDatePopover.classList.contains("hidden")) {
         closeDatePopover();
+        return;
+      }
+      if (!elTagPopover.classList.contains("hidden")) {
+        closeTagPopover();
         return;
       }
       let closedAny = false;
@@ -2185,9 +2536,9 @@
       state.mode === "agenda" &&
       state.focusRegion === "content" &&
       isPlainKey &&
-      (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "d")
+      (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "d" || e.key.toLowerCase() === "t")
     ) {
-      const focusField = e.key.toLowerCase() === "d" ? "deadline" : "scheduled";
+      const key = e.key.toLowerCase();
       const visibleItems = Array.from(
         elAgendaView.querySelectorAll(".agenda-group:not(.collapsed) .agenda-item")
       );
@@ -2196,13 +2547,25 @@
       );
       if (currentEl) {
         e.preventDefault();
+        const agendaItem = findAgendaItemByKey(currentEl.dataset.agendaKey);
+        if (key === "t") {
+          const anchor = currentEl.querySelector(".agenda-title-line") || currentEl;
+          await openTagPopover(
+            anchor,
+            currentEl.dataset.filename,
+            currentEl.dataset.nodeId,
+            agendaItem?.tags || []
+          );
+          return;
+        }
+        const focusField = key === "d" ? "deadline" : "scheduled";
         const anchor = currentEl.querySelector(".node-dates") || currentEl;
         openDatePopover(
           anchor,
           currentEl.dataset.filename,
           currentEl.dataset.nodeId,
-          currentEl.dataset.scheduled ? { date: currentEl.dataset.scheduled } : null,
-          currentEl.dataset.deadline ? { date: currentEl.dataset.deadline } : null,
+          agendaItem?.scheduled || (currentEl.dataset.scheduled ? { date: currentEl.dataset.scheduled } : null),
+          agendaItem?.deadline || (currentEl.dataset.deadline ? { date: currentEl.dataset.deadline } : null),
           focusField
         );
         return;
@@ -2237,6 +2600,20 @@
           if (key === "e") {
             e.preventDefault();
             startEditBody(node.id);
+            return;
+          }
+          if (key === "t") {
+            e.preventDefault();
+            const nodeEl = document.querySelector(
+              `.org-node[data-node-id="${CSS.escape(node.id)}"]`
+            );
+            const anchor =
+              nodeEl?.querySelector('[data-action="tags"]') ||
+              nodeEl?.querySelector(".node-title-wrap") ||
+              nodeEl;
+            if (anchor) {
+              await openTagPopover(anchor, state.currentFile, node.id, node.tags || []);
+            }
             return;
           }
           if (key === "s" || key === "d") {

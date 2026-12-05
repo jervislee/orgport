@@ -148,6 +148,21 @@ class TestOrgStorageUnit(unittest.TestCase):
         for i in range(6):
             self.assertIn(f"並行項目-{i}", titles)
 
+    def test_list_tags_excludes_archive(self) -> None:
+        store = OrgStorage(self.data_dir, seed_if_empty=False)
+        store.create_file("a.org")
+        store.write_raw("a.org", "* TODO 任務一 :工作:alpha:\n* TODO 任務二 :重要:alpha:\n")
+        store.create_file("b.org")
+        store.write_raw("b.org", "* TODO 任務三 :個人:\n")
+        (self.data_dir / "archive.org").write_text(
+            "#+TITLE: Archive\n* DONE 舊項 :archived_only:\n",
+            encoding="utf-8",
+        )
+
+        tags = store.list_tags()
+        self.assertEqual(tags, sorted(["alpha", "個人", "工作", "重要"]))
+        self.assertNotIn("archived_only", tags)
+
 
 if __name__ == "__main__":
     unittest.main()

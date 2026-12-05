@@ -298,6 +298,129 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
             'document.querySelector(".org-node.selected .node-title")?.textContent === "圖片展示與搜尋項目"'
         )
 
+    def test_tags_and_repeaters_outline_and_agenda_e2e(self) -> None:
+        self._open_home_ready()
+
+        # Open inbox.org in Outline view and verify n0 is selected
+        self.browser.eval(
+            'document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()'
+        )
+        self.browser.wait_for(
+            'document.querySelector("#view-title").textContent === "inbox.org" && '
+            'document.querySelector(".org-node.selected")?.dataset.nodeId === "n0"'
+        )
+
+        # Press 't' -> opens #tag-popover focused on #input-tags; enter CJK + ASCII tags and press Enter
+        self.browser.press_key("t")
+        self.browser.wait_for(
+            '!document.getElementById("tag-popover").classList.contains("hidden") && '
+            'document.activeElement?.id === "input-tags"'
+        )
+        self.browser.type_text("工作, urgent, 重要")
+        self.browser.press_key("Enter")
+        self.browser.wait_for(
+            'document.getElementById("tag-popover").classList.contains("hidden") && '
+            'Array.from(document.querySelectorAll(".org-node[data-node-id=\\"n0\\"] .tag-pill"))'
+            '.map(e => e.textContent.trim().replace(/^:|:$/g, "")).join(",") === "工作,urgent,重要"'
+        )
+
+        # Reload page and confirm tags persisted to disk
+        self.browser.navigate(self.base_url)
+        self.browser.wait_for('document.querySelectorAll("#file-list .file-row").length >= 3')
+        self.browser.eval(
+            'document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()'
+        )
+        self.browser.wait_for(
+            'Array.from(document.querySelectorAll(".org-node[data-node-id=\\"n0\\"] .tag-pill"))'
+            '.map(e => e.textContent.trim().replace(/^:|:$/g, "")).includes("工作")'
+        )
+
+        # Click a .tag-pill -> opens #tag-popover; click suggestion chip 'project' and save
+        self.browser.eval(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .tag-pill").click()'
+        )
+        self.browser.wait_for(
+            '!document.getElementById("tag-popover").classList.contains("hidden") && '
+            'Array.from(document.querySelectorAll("#tag-suggestions .chip-btn"))'
+            '.some(el => el.textContent.includes("project"))'
+        )
+        self.browser.eval(
+            'const chip = Array.from(document.querySelectorAll("#tag-suggestions .chip-btn"))'
+            '.find(el => el.textContent.includes("project")); '
+            'chip.click();'
+        )
+        self.browser.eval('document.getElementById("btn-save-tags").click()')
+        self.browser.wait_for(
+            'document.getElementById("tag-popover").classList.contains("hidden") && '
+            'document.querySelectorAll(".org-node[data-node-id=\\"n0\\"] .tag-pill").length >= 4'
+        )
+
+        # Press 's' -> opens #date-popover, set date 2026-12-05 and +1w repeater, press Enter
+        self.browser.press_key("s")
+        self.browser.wait_for(
+            '!document.getElementById("date-popover").classList.contains("hidden") && '
+            'document.activeElement?.id === "input-scheduled"'
+        )
+        self.browser.eval(
+            'document.getElementById("input-scheduled").value = "2026-12-05";'
+            'document.querySelector(\'.quick-repeats[data-target="scheduled"] .chip-btn[data-repeat="+1w"]\').click();'
+            'document.getElementById("input-scheduled").focus();'
+        )
+        self.browser.wait_for(
+            'document.getElementById("input-scheduled-repeat-type").value === "+" && '
+            'document.getElementById("input-scheduled-repeat-val").value === "1" && '
+            'document.getElementById("input-scheduled-repeat-unit").value === "w"'
+        )
+        self.browser.press_key("Enter")
+        self.browser.wait_for(
+            'document.getElementById("date-popover").classList.contains("hidden") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-05") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("+1w")'
+        )
+
+        # Reload and confirm scheduled date + repeater persisted
+        self.browser.navigate(self.base_url)
+        self.browser.wait_for('document.querySelectorAll("#file-list .file-row").length >= 3')
+        self.browser.eval(
+            'document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()'
+        )
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-05") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("+1w")'
+        )
+
+        # Cycle .todo-badge TODO -> WAITING -> DONE; repeat-on-DONE shifts date to 2026-12-12 and stays TODO
+        self.browser.eval(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .todo-badge").click()'
+        )
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .todo-badge")?.textContent.trim() === "WAITING"'
+        )
+        self.browser.eval(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .todo-badge").click()'
+        )
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .todo-badge")?.textContent.trim() === "TODO" && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-12")'
+        )
+
+        # Agenda view: select an agenda item via ArrowDown, then 't' opens #tag-popover and 's' opens #date-popover
+        self.browser.eval('document.getElementById("nav-agenda").click()')
+        self.browser.wait_for(
+            '!document.getElementById("agenda-view").classList.contains("hidden") && '
+            'document.querySelectorAll("#agenda-view .agenda-item").length >= 1'
+        )
+        self.browser.press_key("ArrowDown")
+        self.browser.wait_for('document.querySelector("#agenda-view .agenda-item.selected") !== null')
+        self.browser.press_key("t")
+        self.browser.wait_for('!document.getElementById("tag-popover").classList.contains("hidden")')
+        self.browser.press_key("Escape")
+        self.browser.wait_for('document.getElementById("tag-popover").classList.contains("hidden")')
+        self.browser.press_key("s")
+        self.browser.wait_for('!document.getElementById("date-popover").classList.contains("hidden")')
+        self.browser.press_key("Escape")
+        self.browser.wait_for('document.getElementById("date-popover").classList.contains("hidden")')
+
 
 if __name__ == "__main__":
     unittest.main()

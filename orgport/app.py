@@ -368,6 +368,10 @@ class OrgPortHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"results": self.storage.search(query)})
                 return
 
+            if path == "/api/tags":
+                self._send_json(HTTPStatus.OK, {"tags": self.storage.list_tags()})
+                return
+
             if path == "/api/refile-targets":
                 qs = parse_qs(parsed.query)
                 source_file = qs.get("source_file", [None])[0]
@@ -406,6 +410,7 @@ class OrgPortHandler(BaseHTTPRequestHandler):
                 deadline = data.get("deadline")
                 body = str(data.get("body") or "")
                 file_title = data.get("file_title")
+                tags = data.get("tags")
                 res = self.storage.capture(
                     title=title,
                     todo=todo,
@@ -414,6 +419,7 @@ class OrgPortHandler(BaseHTTPRequestHandler):
                     deadline=deadline,
                     body=body,
                     file_title=file_title,
+                    tags=tags,
                 )
                 self._send_json(HTTPStatus.CREATED, res)
                 return

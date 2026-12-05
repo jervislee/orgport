@@ -378,6 +378,122 @@ class TestOrgPortAPI(unittest.TestCase):
         )
         self.assertEqual(status, 409)
 
+    def test_tags_and_repeaters_api_lifecycle(self) -> None:
+        # Archive a tagged node so archive.org exists and verify GET /api/tags excludes it
+        _, inbox_doc = self._json("GET", "/api/files/inbox.org")
+        status, added_doc = self._json(
+            "POST",
+            "/api/files/inbox.org/nodes",
+            {
+                "title": "即將封存的標籤項目",
+                "todo": "DONE",
+                "tags": ["archived_only"],
+                "etag": inbox_doc["etag"],
+            },
+        )
+        self.assertEqual(status, 201)
+        arch_id = added_doc["active_node_id"]
+        status, inbox_doc = self._json(
+            "POST",
+            f"/api/files/inbox.org/nodes/{arch_id}/action",
+            {"action": "archive", "etag": added_doc["etag"]},
+        )
+        self.assertEqual(status, 200)
+
+        status, tags_res = self._json("GET", "/api/tags")
+        self.assertEqual(status, 200)
+        self.assertIn("work", tags_res["tags"])
+        self.assertIn("project", tags_res["tags"])
+        self.assertNotIn("archived_only", tags_res["tags"])
+
+        # PATCH tags with CJK + ASCII + deduplication
+        status, patched = self._json(
+            "PATCH",
+            "/api/files/inbox.org/nodes/n0",
+            {"tags": ["工作", "urgent", "工作", "重要"], "etag": inbox_doc["etag"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(patched["nodes"][0]["tags"], ["工作", "urgent", "重要"])
+
+        status, tags_res2 = self._json("GET", "/api/tags")
+        self.assertEqual(status, 200)
+        for expected_tag in ("工作", "urgent", "重要"):
+            self.assertIn(expected_tag, tags_res2["tags"])
+
+        # Invalid tags -> 400
+        for bad_tags in (["bad:tag"], ["bad tag"], ["x" * 65]):
+            status, _ = self._json(
+                "PATCH",
+                "/api/files/inbox.org/nodes/n0",
+                {"tags": bad_tags, "etag": patched["etag"]},
+            )
+            self.assertEqual(status, 400)
+
+        # PATCH scheduled & deadline with repeater, preserving time & -2d suffix
+        status, rep_doc = self._json(
+            "PATCH",
+            "/api/files/inbox.org/nodes/n0",
+            {
+                "scheduled": {
+                    "date": "2026-12-05",
+                    "time": "09:30",
+                    "suffix": "-2d",
+                    "repeater": "+1w",
+                },
+                "deadline": {"date": "2026-12-10", "repeater": "++1m"},
+                "etag": patched["etag"],
+            },
+        )
+        self.assertEqual(status, 200)
+        n0 = rep_doc["nodes"][0]
+        self.assertEqual(n0["scheduled"]["repeater"], "+1w")
+        self.assertEqual(n0["scheduled"]["time"], "09:30")
+        self.assertIn("-2d", n0["scheduled"]["suffix"])
+        self.assertEqual(n0["deadline"]["repeater"], "++1m")
+
+        # Invalid repeater -> 400
+        for bad_rep in ("+0d", "+1000d"):
+            status, _ = self._json(
+                "PATCH",
+                "/api/files/inbox.org/nodes/n0",
+                {
+                    "scheduled": {"date": "2026-12-05", "repeater": bad_rep},
+                    "etag": rep_doc["etag"],
+                },
+            )
+            self.assertEqual(status, 400)
+
+        # Marking repeating node DONE shifts dates and keeps active TODO state
+        status, done_rep_doc = self._json(
+            "PATCH",
+            "/api/files/inbox.org/nodes/n0",
+            {"todo": "DONE", "etag": rep_doc["etag"]},
+        )
+        self.assertEqual(status, 200)
+        n0_after = done_rep_doc["nodes"][0]
+        self.assertEqual(n0_after["todo"], "TODO")
+        self.assertIsNone(n0_after["closed"])
+        self.assertEqual(n0_after["scheduled"]["date"], "2026-12-12")
+        self.assertEqual(n0_after["scheduled"]["time"], "09:30")
+        self.assertIn("-2d", n0_after["scheduled"]["suffix"])
+
+        # POST /api/capture with repeater & tags
+        status, cap_res = self._json(
+            "POST",
+            "/api/capture",
+            {
+                "title": "快速收件週期任務",
+                "todo": "TODO",
+                "filename": "inbox.org",
+                "tags": ["收件", "repeat_cap", "收件"],
+                "scheduled": {"date": "2026-12-06", "repeater": "+1w"},
+            },
+        )
+        self.assertEqual(status, 201)
+        cap_node = next(n for n in cap_res["nodes"] if n["id"] == cap_res["active_node_id"])
+        self.assertEqual(cap_node["tags"], ["收件", "repeat_cap"])
+        self.assertEqual(cap_node["scheduled"]["repeater"], "+1w")
+
 
 if __name__ == "__main__":
     unittest.main()
