@@ -259,6 +259,11 @@ code {
   color: var(--accent);
   font-weight: 600;
 }
+.nav-item.kbd-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
+}
 
 .nav-label {
   flex: 1;
@@ -304,6 +309,14 @@ code {
 .file-row.active .file-btn {
   color: var(--accent);
   font-weight: 600;
+}
+.file-row.kbd-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
+}
+.app-shell.focus-sidebar .sidebar {
+  box-shadow: inset -3px 0 0 var(--accent);
 }
 
 .file-btn {
@@ -473,6 +486,10 @@ code {
 .agenda-item:hover {
   background: #fcfbf9;
 }
+.agenda-item.selected {
+  background: #f5f8fc;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
 
 .agenda-main {
   flex: 1;
@@ -633,6 +650,11 @@ code {
 .org-node.selected {
   background: #f5f8fc;
   box-shadow: inset 3px 0 0 var(--accent);
+}
+.app-shell.focus-sidebar .org-node.selected,
+.app-shell.focus-sidebar .agenda-item.selected {
+  background: #f4f2ec;
+  box-shadow: inset 3px 0 0 var(--border-strong);
 }
 .org-node.flash-highlight {
   animation: flashPulse 1.6s ease;

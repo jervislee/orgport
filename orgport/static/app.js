@@ -12,6 +12,9 @@
     collapsed: new Set(),
     foldPhase: 0, // 0: expanded, 1: level-1 only, 2: bodies collapsed
     bodiesCollapsed: false,
+    focusRegion: "content", // "content" | "sidebar"
+    sidebarSelectedKey: "__agenda__",
+    agendaSelectedKey: null,
     selectedNodeId: null,
     editingTitleId: null,
     editingBodyId: null,
@@ -24,6 +27,7 @@
 
   // DOM Shortcuts
   const $ = (sel) => document.querySelector(sel);
+  const elAppShell = $(".app-shell");
   const elSidebar = $("#sidebar");
   const elSidebarBackdrop = $("#sidebar-backdrop");
   const elFileList = $("#file-list");
@@ -149,6 +153,99 @@
     if (!el) return false;
     const tag = el.tagName;
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+  }
+
+  function isAnyOverlayOpen() {
+    if (!$("#lightbox-modal").classList.contains("hidden")) return true;
+    if (!elDatePopover.classList.contains("hidden")) return true;
+    return Array.from(document.querySelectorAll(".modal-backdrop")).some(
+      (m) => !m.classList.contains("hidden")
+    );
+  }
+
+  function syncFocusRegionClass() {
+    if (elAppShell) {
+      elAppShell.classList.toggle("focus-sidebar", state.focusRegion === "sidebar");
+    }
+  }
+
+  function blurActiveButton() {
+    const active = document.activeElement;
+    if (active && active.tagName === "BUTTON") {
+      active.blur();
+    }
+  }
+
+  function getSidebarNavItems() {
+    const items = [{ type: "agenda", key: "__agenda__" }];
+    const regularFiles = state.files.filter((f) => !f.is_archive);
+    const archiveFiles = state.files.filter((f) => f.is_archive);
+    regularFiles.forEach((f) => items.push({ type: "file", key: f.name, name: f.name }));
+    archiveFiles.forEach((f) => items.push({ type: "file", key: f.name, name: f.name }));
+    return items;
+  }
+
+  function selectOutlineNode(nodeId, scroll = true) {
+    state.selectedNodeId = nodeId;
+    document.querySelectorAll(".org-node.selected").forEach((el) => el.classList.remove("selected"));
+    if (!nodeId) return;
+    const el = document.querySelector(`.org-node[data-node-id="${CSS.escape(nodeId)}"]`);
+    if (el) {
+      el.classList.add("selected");
+      if (scroll) el.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function selectAgendaItem(itemEl, scroll = true) {
+    document.querySelectorAll(".agenda-item.selected").forEach((el) => el.classList.remove("selected"));
+    if (!itemEl) {
+      state.agendaSelectedKey = null;
+      return;
+    }
+    state.agendaSelectedKey = itemEl.dataset.agendaKey || null;
+    itemEl.classList.add("selected");
+    if (scroll) itemEl.scrollIntoView({ block: "nearest" });
+  }
+
+  function enterSidebarFocus() {
+    state.focusRegion = "sidebar";
+    state.sidebarSelectedKey =
+      state.mode === "agenda" ? "__agenda__" : (state.currentFile || "__agenda__");
+    blurActiveButton();
+    syncFocusRegionClass();
+    renderSidebar();
+    const focused = elSidebar.querySelector(".kbd-focused");
+    if (focused) focused.scrollIntoView({ block: "nearest" });
+  }
+
+  function enterContentFocus() {
+    state.focusRegion = "content";
+    blurActiveButton();
+    syncFocusRegionClass();
+    renderSidebar();
+    if (state.mode === "outline") {
+      const visible = getVisibleNodes(state.doc?.nodes || []);
+      if (visible.length === 0) {
+        selectOutlineNode(null, false);
+        return;
+      }
+      const targetId = visible.some((n) => n.id === state.selectedNodeId)
+        ? state.selectedNodeId
+        : visible[0].id;
+      selectOutlineNode(targetId, true);
+    } else if (state.mode === "agenda") {
+      const visibleItems = Array.from(
+        elAgendaView.querySelectorAll(".agenda-group:not(.collapsed) .agenda-item")
+      );
+      if (visibleItems.length === 0) {
+        selectAgendaItem(null, false);
+        return;
+      }
+      const matched =
+        visibleItems.find((el) => el.dataset.agendaKey === state.agendaSelectedKey) ||
+        visibleItems[0];
+      selectAgendaItem(matched, true);
+    }
   }
 
   function nextTodoState(current, doc) {
@@ -404,20 +501,29 @@
     populateCaptureFileSelect();
   }
 
-  async function loadAgenda() {
+  async function loadAgenda(options = {}) {
     state.mode = "agenda";
     state.currentFile = null;
     state.doc = null;
     state.editingBodyId = null;
     state.editingTitleId = null;
+    if (options.keepFocusRegion === "sidebar") {
+      state.focusRegion = "sidebar";
+    } else {
+      state.focusRegion = "content";
+      state.sidebarSelectedKey = "__agenda__";
+      blurActiveButton();
+    }
     const data = await apiFetch("/api/agenda");
     state.agenda = data;
+    syncFocusRegionClass();
     renderHeader();
     renderSidebar();
     renderMainView();
   }
 
   async function openFile(filename, options = {}) {
+    const prevFile = state.currentFile;
     const data = await apiFetch(`/api/files/${encodeURIComponent(filename)}`);
     state.currentFile = data.filename;
     state.doc = data;
@@ -429,10 +535,23 @@
       state.editingBodyId = null;
       state.editingTitleId = null;
     }
+    if (options.keepFocusRegion === "sidebar") {
+      state.focusRegion = "sidebar";
+    } else {
+      state.focusRegion = "content";
+      state.sidebarSelectedKey = data.filename;
+      blurActiveButton();
+    }
     if (options.focusNodeId) {
       expandAncestorsOf(options.focusNodeId);
       state.selectedNodeId = options.focusNodeId;
+    } else if (
+      prevFile !== data.filename ||
+      !(data.nodes || []).some((n) => n.id === state.selectedNodeId)
+    ) {
+      state.selectedNodeId = data.nodes && data.nodes[0] ? data.nodes[0].id : null;
     }
+    syncFocusRegionClass();
     renderHeader();
     renderSidebar();
     renderMainView();
@@ -464,6 +583,10 @@
 
   function renderSidebar() {
     elNavAgenda.classList.toggle("active", state.mode === "agenda");
+    elNavAgenda.classList.toggle(
+      "kbd-focused",
+      state.focusRegion === "sidebar" && state.sidebarSelectedKey === "__agenda__"
+    );
 
     if (state.agenda) {
       const dueCount = (state.agenda.overdue?.length || 0) + (state.agenda.today?.length || 0);
@@ -489,7 +612,11 @@
 
   function createFileRow(f, isArchive) {
     const li = document.createElement("li");
-    li.className = `file-row ${state.mode !== "agenda" && state.currentFile === f.name ? "active" : ""}`;
+    const isActive = state.mode !== "agenda" && state.currentFile === f.name;
+    const isKbdFocused =
+      state.focusRegion === "sidebar" && state.sidebarSelectedKey === f.name;
+    li.className = `file-row ${isActive ? "active" : ""} ${isKbdFocused ? "kbd-focused" : ""}`;
+    li.dataset.sidebarKey = f.name;
 
     const btn = document.createElement("button");
     btn.className = "file-btn";
@@ -610,8 +737,12 @@
   }
 
   function createAgendaItem(item) {
+    const agendaKey = `${item.filename}::${item.node_id}`;
     const li = document.createElement("li");
-    li.className = "agenda-item";
+    li.className = `agenda-item ${state.agendaSelectedKey === agendaKey ? "selected" : ""}`;
+    li.dataset.filename = item.filename;
+    li.dataset.nodeId = item.node_id;
+    li.dataset.agendaKey = agendaKey;
 
     const badge = document.createElement("button");
     badge.className = `todo-badge ${badgeClassForTodo(item.todo)}`;
@@ -793,10 +924,13 @@
     wrap.dataset.nodeId = node.id;
 
     wrap.addEventListener("click", () => {
+      if (state.focusRegion !== "content") {
+        state.focusRegion = "content";
+        syncFocusRegionClass();
+        renderSidebar();
+      }
       if (state.selectedNodeId !== node.id) {
-        state.selectedNodeId = node.id;
-        document.querySelectorAll(".org-node.selected").forEach((el) => el.classList.remove("selected"));
-        wrap.classList.add("selected");
+        selectOutlineNode(node.id, false);
       }
     });
 
@@ -1534,6 +1668,153 @@
       e.preventDefault();
       openModal("shortcuts-modal");
       return;
+    }
+
+    if (isAnyOverlayOpen()) {
+      return;
+    }
+
+    const isPlainKey = !e.altKey && !mod && !e.shiftKey;
+
+    // Arrow-key navigation across Sidebar <-> Outline <-> Agenda
+    if (isPlainKey && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter"].includes(e.key)) {
+      if (state.focusRegion === "sidebar") {
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+          e.preventDefault();
+          const items = getSidebarNavItems();
+          if (!items.length) return;
+          let idx = items.findIndex((it) => it.key === state.sidebarSelectedKey);
+          if (idx === -1) idx = 0;
+          const nextIdx =
+            e.key === "ArrowDown"
+              ? Math.min(items.length - 1, idx + 1)
+              : Math.max(0, idx - 1);
+          const target = items[nextIdx];
+          state.sidebarSelectedKey = target.key;
+          renderSidebar();
+          const focusedEl = elSidebar.querySelector(".kbd-focused");
+          if (focusedEl) focusedEl.scrollIntoView({ block: "nearest" });
+          if (target.type === "agenda") {
+            await loadAgenda({ keepFocusRegion: "sidebar" });
+          } else {
+            await openFile(target.name, { keepFocusRegion: "sidebar" });
+          }
+          return;
+        }
+        if (e.key === "ArrowRight" || e.key === "Enter") {
+          e.preventDefault();
+          if (state.mode === "raw") {
+            await toggleRawMode();
+          }
+          enterContentFocus();
+          return;
+        }
+      } else if (state.focusRegion === "content" && state.mode === "outline" && state.currentFile) {
+        const nodes = state.doc?.nodes || [];
+        const visible = getVisibleNodes(nodes);
+
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+          e.preventDefault();
+          if (!visible.length) return;
+          const curIdx = visible.findIndex((n) => n.id === state.selectedNodeId);
+          let nextNode;
+          if (curIdx === -1) {
+            nextNode = e.key === "ArrowDown" ? visible[0] : visible[visible.length - 1];
+          } else {
+            const nextIdx =
+              e.key === "ArrowDown"
+                ? Math.min(visible.length - 1, curIdx + 1)
+                : Math.max(0, curIdx - 1);
+            nextNode = visible[nextIdx];
+          }
+          selectOutlineNode(nextNode.id, true);
+          return;
+        }
+
+        if (e.key === "ArrowRight") {
+          e.preventDefault();
+          if (!visible.length) return;
+          const curNode = visible.find((n) => n.id === state.selectedNodeId);
+          if (!curNode) {
+            selectOutlineNode(visible[0].id, true);
+            return;
+          }
+          if (curNode.has_children) {
+            if (state.collapsed.has(curNode.id)) {
+              state.collapsed.delete(curNode.id);
+              renderOutlineView();
+              selectOutlineNode(curNode.id, true);
+            } else {
+              const rawIdx = nodes.findIndex((n) => n.id === curNode.id);
+              if (rawIdx !== -1 && rawIdx + 1 < nodes.length && nodes[rawIdx + 1].level > curNode.level) {
+                selectOutlineNode(nodes[rawIdx + 1].id, true);
+              }
+            }
+          }
+          return;
+        }
+
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          const curNode = visible.find((n) => n.id === state.selectedNodeId);
+          if (!curNode) {
+            enterSidebarFocus();
+            return;
+          }
+          if (curNode.has_children && !state.collapsed.has(curNode.id)) {
+            state.collapsed.add(curNode.id);
+            renderOutlineView();
+            selectOutlineNode(curNode.id, true);
+            return;
+          }
+          if (curNode.parent_id) {
+            selectOutlineNode(curNode.parent_id, true);
+            return;
+          }
+          enterSidebarFocus();
+          return;
+        }
+      } else if (state.focusRegion === "content" && state.mode === "agenda") {
+        const visibleItems = Array.from(
+          elAgendaView.querySelectorAll(".agenda-group:not(.collapsed) .agenda-item")
+        );
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+          e.preventDefault();
+          if (!visibleItems.length) return;
+          const curIdx = visibleItems.findIndex(
+            (el) => el.dataset.agendaKey === state.agendaSelectedKey
+          );
+          let targetEl;
+          if (curIdx === -1) {
+            targetEl = e.key === "ArrowDown" ? visibleItems[0] : visibleItems[visibleItems.length - 1];
+          } else {
+            const nextIdx =
+              e.key === "ArrowDown"
+                ? Math.min(visibleItems.length - 1, curIdx + 1)
+                : Math.max(0, curIdx - 1);
+            targetEl = visibleItems[nextIdx];
+          }
+          selectAgendaItem(targetEl, true);
+          return;
+        }
+        if (e.key === "ArrowRight" || e.key === "Enter") {
+          const currentEl = visibleItems.find(
+            (el) => el.dataset.agendaKey === state.agendaSelectedKey
+          );
+          if (currentEl) {
+            e.preventDefault();
+            await openFile(currentEl.dataset.filename, {
+              focusNodeId: currentEl.dataset.nodeId,
+            });
+            return;
+          }
+        }
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          enterSidebarFocus();
+          return;
+        }
+      }
     }
 
     if (state.mode === "outline" && state.currentFile) {
