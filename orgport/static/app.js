@@ -750,6 +750,8 @@
     li.dataset.filename = item.filename;
     li.dataset.nodeId = item.node_id;
     li.dataset.agendaKey = agendaKey;
+    li.dataset.scheduled = item.scheduled?.date || "";
+    li.dataset.deadline = item.deadline?.date || "";
 
     const badge = document.createElement("button");
     badge.className = `todo-badge ${badgeClassForTodo(item.todo)}`;
@@ -819,7 +821,7 @@
     if (item.deadline) {
       datesDiv.appendChild(
         createDatePill("期限", item.deadline.date, today, (anchor) =>
-          openDatePopover(anchor, item.filename, item.node_id, item.scheduled, item.deadline)
+          openDatePopover(anchor, item.filename, item.node_id, item.scheduled, item.deadline, "deadline")
         )
       );
     }
@@ -1055,7 +1057,7 @@
     if (node.deadline) {
       datesDiv.appendChild(
         createDatePill("期限", node.deadline.date, today, (anchor) =>
-          openDatePopover(anchor, state.currentFile, node.id, node.scheduled, node.deadline)
+          openDatePopover(anchor, state.currentFile, node.id, node.scheduled, node.deadline, "deadline")
         )
       );
     }
@@ -1065,11 +1067,12 @@
     const actions = document.createElement("div");
     actions.className = "node-actions";
 
-    const addActBtn = (label, title, onClick) => {
+    const addActBtn = (label, title, onClick, actionAttr) => {
       const b = document.createElement("button");
       b.className = "icon-btn";
       b.textContent = label;
       b.title = title;
+      if (actionAttr) b.dataset.action = actionAttr;
       b.onclick = (e) => {
         e.stopPropagation();
         onClick(b);
@@ -1077,10 +1080,13 @@
       actions.appendChild(b);
     };
 
-    addActBtn("📅", "設定排程/期限", (btn) =>
-      openDatePopover(btn, state.currentFile, node.id, node.scheduled, node.deadline)
+    addActBtn(
+      "📅",
+      "設定排程 (s) / 期限 (d)",
+      (btn) => openDatePopover(btn, state.currentFile, node.id, node.scheduled, node.deadline),
+      "date"
     );
-    addActBtn("📝", "編輯筆記 / 貼上圖片", () => startEditBody(node.id));
+    addActBtn("📝", "編輯筆記 / 貼上圖片 (e)", () => startEditBody(node.id));
     addActBtn("↳", "新增子項目", async () => {
       const title = prompt("輸入子項目名稱：");
       if (title && title.trim()) {
@@ -1099,18 +1105,7 @@
         showToast("已封存至 archive.org");
       });
     }
-    addActBtn("🗑", "刪除節點（含子項目）", async () => {
-      if (!confirm(`確定要刪除「${node.title}」及其所有子項目嗎？`)) return;
-      const res = await apiFetch(
-        `/api/files/${encodeURIComponent(state.currentFile)}/nodes/${encodeURIComponent(node.id)}?etag=${encodeURIComponent(state.doc.etag)}`,
-        { method: "DELETE" }
-      );
-      state.doc = res;
-      state.selectedNodeId = res.active_node_id || null;
-      renderHeader();
-      renderOutlineView();
-      await refreshSidebarFiles();
-    });
+    addActBtn("🗑", "刪除節點（含子項目）(Ctrl+D)", () => deleteNodeFromCurrentFile(node));
 
     headRow.appendChild(actions);
     wrap.appendChild(headRow);
@@ -1272,6 +1267,24 @@
     await refreshSidebarFiles();
   }
 
+  async function deleteNodeFromCurrentFile(node) {
+    if (!state.currentFile || !node) return;
+    if (!confirm(`確定要刪除「${node.title}」及其所有子項目嗎？`)) return;
+    const res = await apiFetch(
+      `/api/files/${encodeURIComponent(state.currentFile)}/nodes/${encodeURIComponent(node.id)}?etag=${encodeURIComponent(state.doc?.etag || "")}`,
+      { method: "DELETE" }
+    );
+    state.doc = res;
+    const validIds = new Set((res.nodes || []).map((n) => n.id));
+    for (const id of Array.from(state.collapsed)) {
+      if (!validIds.has(id)) state.collapsed.delete(id);
+    }
+    state.selectedNodeId = res.active_node_id || null;
+    renderHeader();
+    renderOutlineView();
+    await refreshSidebarFiles();
+  }
+
   function toggleNodeCollapse(nodeId) {
     if (state.collapsed.has(nodeId)) state.collapsed.delete(nodeId);
     else state.collapsed.add(nodeId);
@@ -1334,7 +1347,7 @@
 
   // --- Date Popover ---
 
-  function openDatePopover(anchorEl, filename, nodeId, scheduled, deadline) {
+  function openDatePopover(anchorEl, filename, nodeId, scheduled, deadline, focusField = "scheduled") {
     state.dateTarget = { filename, nodeId };
     elInputScheduled.value = scheduled?.date || "";
     elInputDeadline.value = deadline?.date || "";
@@ -1345,9 +1358,16 @@
     const top = Math.min(window.innerHeight - 280, rect.bottom + 6);
     elDatePopover.style.left = `${left}px`;
     elDatePopover.style.top = `${top}px`;
+    requestAnimationFrame(() => {
+      const targetInput = focusField === "deadline" ? elInputDeadline : elInputScheduled;
+      targetInput.focus();
+    });
   }
 
   function closeDatePopover() {
+    if (document.activeElement && elDatePopover.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
     elDatePopover.classList.add("hidden");
     state.dateTarget = null;
   }
@@ -1370,7 +1390,8 @@
       };
     });
   });
-  $("#btn-save-dates").onclick = async () => {
+
+  async function applyDatePopover() {
     if (!state.dateTarget) return;
     const { filename, nodeId } = state.dateTarget;
     const payload = {
@@ -1380,7 +1401,18 @@
     closeDatePopover();
     await patchNode(filename, nodeId, payload);
     if (state.mode === "agenda") await loadAgenda();
-  };
+  }
+
+  $("#btn-save-dates").onclick = applyDatePopover;
+  [elInputScheduled, elInputDeadline].forEach((inp) => {
+    inp.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        applyDatePopover();
+      }
+    });
+  });
 
   // --- Modals (Capture, New File, Search, Shortcuts, Lightbox) ---
 
@@ -2146,18 +2178,86 @@
       }
     }
 
+    if (
+      state.mode === "agenda" &&
+      state.focusRegion === "content" &&
+      isPlainKey &&
+      (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "d")
+    ) {
+      const focusField = e.key.toLowerCase() === "d" ? "deadline" : "scheduled";
+      const visibleItems = Array.from(
+        elAgendaView.querySelectorAll(".agenda-group:not(.collapsed) .agenda-item")
+      );
+      const currentEl = visibleItems.find(
+        (el) => el.dataset.agendaKey === state.agendaSelectedKey
+      );
+      if (currentEl) {
+        e.preventDefault();
+        const anchor = currentEl.querySelector(".node-dates") || currentEl;
+        openDatePopover(
+          anchor,
+          currentEl.dataset.filename,
+          currentEl.dataset.nodeId,
+          currentEl.dataset.scheduled ? { date: currentEl.dataset.scheduled } : null,
+          currentEl.dataset.deadline ? { date: currentEl.dataset.deadline } : null,
+          focusField
+        );
+        return;
+      }
+    }
+
     if (state.mode === "outline" && state.currentFile) {
       if (
-        isPlainKey &&
-        e.key.toLowerCase() === "m" &&
+        mod &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "d" &&
         state.focusRegion === "content" &&
         state.selectedNodeId
       ) {
         const node = (state.doc?.nodes || []).find((n) => n.id === state.selectedNodeId);
         if (node) {
           e.preventDefault();
-          await openRefileModal(state.currentFile, node);
+          await deleteNodeFromCurrentFile(node);
           return;
+        }
+      }
+      if (isPlainKey && state.focusRegion === "content" && state.selectedNodeId) {
+        const key = e.key.toLowerCase();
+        const node = (state.doc?.nodes || []).find((n) => n.id === state.selectedNodeId);
+        if (node) {
+          if (key === "m") {
+            e.preventDefault();
+            await openRefileModal(state.currentFile, node);
+            return;
+          }
+          if (key === "e") {
+            e.preventDefault();
+            startEditBody(node.id);
+            return;
+          }
+          if (key === "s" || key === "d") {
+            e.preventDefault();
+            const focusField = key === "d" ? "deadline" : "scheduled";
+            const nodeEl = document.querySelector(
+              `.org-node[data-node-id="${CSS.escape(node.id)}"]`
+            );
+            const anchor =
+              nodeEl?.querySelector('[data-action="date"]') ||
+              nodeEl?.querySelector(".node-dates") ||
+              nodeEl;
+            if (anchor) {
+              openDatePopover(
+                anchor,
+                state.currentFile,
+                node.id,
+                node.scheduled,
+                node.deadline,
+                focusField
+              );
+            }
+            return;
+          }
         }
       }
       if (e.key === "Tab" && e.shiftKey) {
