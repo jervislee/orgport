@@ -2,6 +2,8 @@
 
 (() => {
   const STATE_CYCLE = ["", "TODO", "WAITING", "DONE"];
+  const CAPTURE_NEW_FILE_VALUE = "__new__";
+  const ORG_FILENAME_RE = /^[\w\u4e00-\u9fff\u3400-\u4dbf\- ]+\.org$/;
 
   const state = {
     mode: "agenda", // "agenda" | "outline" | "raw"
@@ -23,6 +25,11 @@
     imageInsertTarget: null, // { textarea, onAfterInsert }
     searchSelectedIdx: 0,
     searchResults: [],
+    refileTarget: null, // { filename, nodeId, title, childCount }
+    refileAllTargets: [],
+    refileFiltered: [],
+    refileSelectedIdx: 0,
+    refileBusy: false,
   };
 
   // DOM Shortcuts
@@ -1085,6 +1092,7 @@
     addActBtn("↓", "向下移動 (Alt+↓)", () => runNodeAction(state.currentFile, node.id, { action: "move_down" }));
     addActBtn("←", "升級 (Alt+←)", () => runNodeAction(state.currentFile, node.id, { action: "promote" }));
     addActBtn("→", "降級 (Alt+→)", () => runNodeAction(state.currentFile, node.id, { action: "demote" }));
+    addActBtn("↪", "移動 / Reorg (m)", () => openRefileModal(state.currentFile, node));
     if (state.currentFile && state.currentFile.toLowerCase() !== "archive.org") {
       addActBtn("📦", "封存至 archive.org", async () => {
         await runNodeAction(state.currentFile, node.id, { action: "archive" });
@@ -1393,9 +1401,48 @@
     });
   });
 
+  function normalizeOrgFilenameInput(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "";
+    if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) return "";
+    const withExt = trimmed.toLowerCase().endsWith(".org") ? trimmed : `${trimmed}.org`;
+    return ORG_FILENAME_RE.test(withExt) ? withExt : "";
+  }
+
+  function updateCaptureNewFileUI() {
+    const sel = $("#capture-file");
+    const row = $("#capture-newfile-row");
+    const inp = $("#capture-new-filename");
+    const hint = $("#capture-newfile-hint");
+    const isNew = sel.value === CAPTURE_NEW_FILE_VALUE;
+    row.classList.toggle("hidden", !isNew);
+    inp.required = isNew;
+    if (!isNew) {
+      hint.textContent = "";
+      return;
+    }
+    const raw = inp.value.trim();
+    if (!raw) {
+      hint.textContent = "可輸入英文、數字、中文或空格，送出時自動建立 .org 檔案";
+      return;
+    }
+    const normalized = normalizeOrgFilenameInput(raw);
+    if (!normalized) {
+      hint.textContent = "檔名僅允許英數字、中文、空格、連字號與底線";
+      return;
+    }
+    const existing = state.files.find((f) => f.name.toLowerCase() === normalized.toLowerCase());
+    if (existing) {
+      hint.textContent = `檔案「${existing.name}」已存在，送出後會直接新增至該檔案`;
+    } else {
+      hint.textContent = `將建立新檔案：${normalized}`;
+    }
+  }
+
   function populateCaptureFileSelect() {
     const sel = $("#capture-file");
     const current = sel.value;
+    const captureOpen = !$("#capture-modal").classList.contains("hidden");
     sel.innerHTML = "";
     const candidates = state.files.filter((f) => !f.is_archive);
     if (candidates.length === 0) {
@@ -1403,41 +1450,77 @@
       opt.value = "inbox.org";
       opt.textContent = "inbox.org";
       sel.appendChild(opt);
-      return;
+    } else {
+      candidates.forEach((f) => {
+        const opt = document.createElement("option");
+        opt.value = f.name;
+        opt.textContent = f.name;
+        sel.appendChild(opt);
+      });
     }
-    candidates.forEach((f) => {
-      const opt = document.createElement("option");
-      opt.value = f.name;
-      opt.textContent = f.name;
-      sel.appendChild(opt);
-    });
-    if (current && candidates.some((f) => f.name === current)) {
+
+    const newOpt = document.createElement("option");
+    newOpt.value = CAPTURE_NEW_FILE_VALUE;
+    newOpt.textContent = "＋ 新增 .org 檔案...";
+    sel.appendChild(newOpt);
+
+    if (captureOpen && current === CAPTURE_NEW_FILE_VALUE) {
+      sel.value = CAPTURE_NEW_FILE_VALUE;
+    } else if (current && candidates.some((f) => f.name === current)) {
       sel.value = current;
     } else if (candidates.some((f) => f.name === "inbox.org")) {
       sel.value = "inbox.org";
+    } else if (candidates.length > 0) {
+      sel.value = candidates[0].name;
     }
+    updateCaptureNewFileUI();
   }
 
   function openCaptureModal() {
+    openModal("capture-modal");
     populateCaptureFileSelect();
+    if ($("#capture-file").value === CAPTURE_NEW_FILE_VALUE) {
+      const firstExisting = state.files.find((f) => !f.is_archive);
+      $("#capture-file").value =
+        state.files.some((f) => f.name === "inbox.org")
+          ? "inbox.org"
+          : (firstExisting ? firstExisting.name : "inbox.org");
+    }
+    $("#capture-new-filename").value = "";
+    updateCaptureNewFileUI();
     $("#capture-title").value = "";
     $("#capture-todo").value = "TODO";
     $("#capture-scheduled").value = "";
     $("#capture-body").value = "";
-    openModal("capture-modal");
     requestAnimationFrame(() => $("#capture-title").focus());
   }
 
   const elCaptureBody = $("#capture-body");
   bindImagePasteAndDrop(elCaptureBody);
   $("#btn-capture-img").onclick = () => triggerImagePicker(elCaptureBody);
+  $("#capture-file").addEventListener("change", () => {
+    updateCaptureNewFileUI();
+    if ($("#capture-file").value === CAPTURE_NEW_FILE_VALUE) {
+      requestAnimationFrame(() => $("#capture-new-filename").focus());
+    }
+  });
+  $("#capture-new-filename").addEventListener("input", updateCaptureNewFileUI);
 
   $("#capture-form").onsubmit = async (e) => {
     e.preventDefault();
     const title = $("#capture-title").value.trim();
     if (!title) return;
-    const filename = $("#capture-file").value || "inbox.org";
-    await apiFetch("/api/capture", {
+    let filename = $("#capture-file").value || "inbox.org";
+    if (filename === CAPTURE_NEW_FILE_VALUE) {
+      const newName = $("#capture-new-filename").value.trim();
+      if (!newName) {
+        showToast("請輸入新 .org 檔案名稱", { error: true });
+        $("#capture-new-filename").focus();
+        return;
+      }
+      filename = newName;
+    }
+    const res = await apiFetch("/api/capture", {
       method: "POST",
       json: {
         title,
@@ -1447,11 +1530,14 @@
         body: elCaptureBody.value,
       },
     });
+    const actualFilename = res.filename || filename;
     closeModal("capture-modal");
-    showToast(`已新增至 ${filename}`);
+    showToast(
+      res.created_file ? `已建立 ${actualFilename} 並新增項目` : `已新增至 ${actualFilename}`
+    );
     await refreshSidebarFiles();
     if (state.mode === "agenda") await loadAgenda();
-    else if (state.currentFile === filename) await openFile(filename, { keepMode: true });
+    else if (state.currentFile === actualFilename) await openFile(actualFilename, { keepMode: true });
   };
 
   // New file modal
@@ -1549,6 +1635,249 @@
     closeModal("search-modal");
     openFile(r.filename, { focusNodeId: r.node_id });
   }
+
+  // Refile / Reorg modal
+  const elRefileInput = $("#refile-input");
+  const elRefileResults = $("#refile-results");
+  const elRefileSourceLabel = $("#refile-source-label");
+
+  function countSubtreeChildren(nodes, nodeId) {
+    const idx = nodes.findIndex((n) => n.id === nodeId);
+    if (idx === -1) return 0;
+    const rootLevel = nodes[idx].level;
+    let count = 0;
+    for (let i = idx + 1; i < nodes.length && nodes[i].level > rootLevel; i++) {
+      count++;
+    }
+    return count;
+  }
+
+  async function openRefileModal(filename, node) {
+    if (!filename || !node) return;
+    const childCount = countSubtreeChildren(state.doc?.nodes || [], node.id);
+    state.refileTarget = {
+      filename,
+      nodeId: node.id,
+      title: node.title,
+      childCount,
+    };
+    state.refileAllTargets = [];
+    state.refileFiltered = [];
+    state.refileSelectedIdx = 0;
+    state.refileBusy = false;
+
+    elRefileSourceLabel.textContent =
+      childCount > 0 ? `${node.title}（含 ${childCount} 個子項目）` : node.title;
+    elRefileInput.value = "";
+    elRefileResults.innerHTML = `<div class="empty-hint">載入目標清單中...</div>`;
+    openModal("refile-modal");
+    requestAnimationFrame(() => elRefileInput.focus());
+
+    try {
+      const url = `/api/refile-targets?source_file=${encodeURIComponent(filename)}&source_node_id=${encodeURIComponent(node.id)}`;
+      const data = await apiFetch(url);
+      if (!state.refileTarget || state.refileTarget.nodeId !== node.id) return;
+      state.refileAllTargets = data.targets || [];
+      filterAndRenderRefileTargets();
+    } catch {
+      closeModal("refile-modal");
+    }
+  }
+
+  function filterAndRenderRefileTargets() {
+    const q = elRefileInput.value.trim();
+    const tokens = q ? q.toLowerCase().split(/\s+/).filter(Boolean) : [];
+    const srcFile = state.refileTarget?.filename || "";
+
+    let list = state.refileAllTargets.filter((t) => {
+      if (!tokens.length) return true;
+      const hay = `${t.filename} ${t.display_path} ${t.title}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+
+    if (!tokens.length && srcFile) {
+      // Prioritize other .org files at the top for quick cross-file triage
+      const otherFiles = list.filter((t) => t.filename !== srcFile);
+      const sameFile = list.filter((t) => t.filename === srcFile);
+      list = [...otherFiles, ...sameFile];
+    }
+
+    if (q) {
+      const normalized = normalizeOrgFilenameInput(q);
+      if (
+        normalized &&
+        !state.files.some((f) => f.name.toLowerCase() === normalized.toLowerCase())
+      ) {
+        list = [
+          ...list,
+          {
+            isNewFile: true,
+            filename: normalized,
+            node_id: null,
+            level: 0,
+            title: normalized,
+            todo: "",
+            outline_path: [],
+            display_path: normalized,
+          },
+        ];
+      }
+    }
+
+    state.refileFiltered = list;
+    if (state.refileSelectedIdx >= list.length) {
+      state.refileSelectedIdx = Math.max(0, list.length - 1);
+    }
+    renderRefileResults();
+  }
+
+  function renderRefileResults() {
+    elRefileResults.innerHTML = "";
+    const list = state.refileFiltered;
+    if (!list.length) {
+      elRefileResults.innerHTML = `<div class="empty-hint">找不到符合的目標；也可直接輸入合法檔名建立新 .org 檔</div>`;
+      return;
+    }
+
+    list.forEach((opt, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `search-result-item ${idx === state.refileSelectedIdx ? "active" : ""}`;
+
+      const top = document.createElement("div");
+      top.className = "refile-result-row";
+
+      const left = document.createElement("div");
+      left.className = "search-res-top";
+      if (opt.todo) {
+        const b = document.createElement("span");
+        b.className = `todo-badge ${badgeClassForTodo(opt.todo)}`;
+        b.textContent = opt.todo;
+        left.appendChild(b);
+      }
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = opt.isNewFile
+        ? `建立新檔案「${opt.filename}」並移至頂層`
+        : (opt.node_id === null ? `${opt.filename}（檔案頂層）` : opt.title);
+      left.appendChild(titleSpan);
+
+      const badge = document.createElement("span");
+      if (opt.isNewFile) {
+        badge.className = "refile-badge is-new";
+        badge.textContent = "建立新檔";
+      } else if (opt.node_id === null) {
+        badge.className = "refile-badge is-root";
+        badge.textContent = "檔案頂層";
+      } else {
+        badge.className = "refile-badge";
+        badge.textContent = "成為子項目";
+      }
+
+      top.appendChild(left);
+      top.appendChild(badge);
+      btn.appendChild(top);
+
+      const meta = document.createElement("div");
+      meta.className = "search-res-meta";
+      if (opt.isNewFile) {
+        meta.textContent = `新建 ${opt.filename} 並作為頂層項目`;
+      } else if (opt.node_id === null) {
+        meta.textContent = `${opt.filename} › 頂層（*）`;
+      } else {
+        meta.textContent = [opt.filename, ...(opt.outline_path || []), opt.title].join(" › ");
+      }
+      btn.appendChild(meta);
+
+      btn.onclick = () => executeRefile(opt);
+      elRefileResults.appendChild(btn);
+    });
+
+    const activeBtn = elRefileResults.querySelector(".search-result-item.active");
+    if (activeBtn) activeBtn.scrollIntoView({ block: "nearest" });
+  }
+
+  async function executeRefile(targetOption) {
+    if (!state.refileTarget || !targetOption || state.refileBusy) return;
+    state.refileBusy = true;
+    const src = state.refileTarget;
+    try {
+      const res = await apiFetch(
+        `/api/files/${encodeURIComponent(src.filename)}/nodes/${encodeURIComponent(src.nodeId)}/action`,
+        {
+          method: "POST",
+          json: {
+            action: "refile",
+            target_file: targetOption.filename,
+            target_parent_id: targetOption.node_id || null,
+            etag: state.currentFile === src.filename ? state.doc?.etag : undefined,
+          },
+        }
+      );
+
+      closeModal("refile-modal");
+      state.refileTarget = null;
+
+      if (state.currentFile === src.filename) {
+        state.doc = res;
+        const validIds = new Set((res.nodes || []).map((n) => n.id));
+        for (const id of Array.from(state.collapsed)) {
+          if (!validIds.has(id)) state.collapsed.delete(id);
+        }
+        state.selectedNodeId = res.active_node_id || null;
+        renderHeader();
+        renderOutlineView();
+      }
+      await refreshSidebarFiles();
+
+      const info = res.refile || {};
+      const destFile = info.target_file || targetOption.filename;
+      const destNodeId = info.target_node_id;
+      if (destFile === src.filename) {
+        const destDesc = targetOption.node_id ? `「${targetOption.title}」底下` : `${destFile} 頂層`;
+        showToast(`已移動至${destDesc}`);
+      } else {
+        let msg;
+        if (info.created_file) {
+          msg = `已建立 ${destFile} 並移入項目`;
+        } else if (targetOption.node_id) {
+          msg = `已移動至 ${destFile} › ${targetOption.title}`;
+        } else {
+          msg = `已移動至 ${destFile}`;
+        }
+        showToast(msg, {
+          duration: 6500,
+          actionLabel: "前往查看",
+          onAction: () => openFile(destFile, { focusNodeId: destNodeId }),
+        });
+      }
+    } finally {
+      state.refileBusy = false;
+    }
+  }
+
+  elRefileInput.addEventListener("input", () => {
+    state.refileSelectedIdx = 0;
+    filterAndRenderRefileTargets();
+  });
+
+  elRefileInput.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (!state.refileFiltered.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.refileSelectedIdx = (state.refileSelectedIdx + 1) % state.refileFiltered.length;
+      renderRefileResults();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.refileSelectedIdx =
+        (state.refileSelectedIdx - 1 + state.refileFiltered.length) % state.refileFiltered.length;
+      renderRefileResults();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const chosen = state.refileFiltered[state.refileSelectedIdx];
+      if (chosen) executeRefile(chosen);
+    }
+  });
 
   // Lightbox
   function openLightbox(src, caption) {
@@ -1818,6 +2147,19 @@
     }
 
     if (state.mode === "outline" && state.currentFile) {
+      if (
+        isPlainKey &&
+        e.key.toLowerCase() === "m" &&
+        state.focusRegion === "content" &&
+        state.selectedNodeId
+      ) {
+        const node = (state.doc?.nodes || []).find((n) => n.id === state.selectedNodeId);
+        if (node) {
+          e.preventDefault();
+          await openRefileModal(state.currentFile, node);
+          return;
+        }
+      }
       if (e.key === "Tab" && e.shiftKey) {
         e.preventDefault();
         cycleGlobalFold();

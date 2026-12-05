@@ -179,6 +179,11 @@
             <input id="capture-scheduled" type="date">
           </div>
         </div>
+        <div id="capture-newfile-row" class="form-group capture-newfile-row hidden">
+          <label for="capture-new-filename">新檔案名稱（自動加上 .org）</label>
+          <input id="capture-new-filename" type="text" placeholder="例如：讀書筆記 或 work">
+          <div id="capture-newfile-hint" class="form-hint"></div>
+        </div>
         <div class="form-group">
           <div class="label-row">
             <label for="capture-body">筆記內容 / Checklist（支援 <kbd>Ctrl+V</kbd> 貼上或拖曳圖片）</label>
@@ -232,6 +237,27 @@
     </div>
   </div>
 
+  <!-- Refile / Reorg Modal -->
+  <div id="refile-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="refile-input">
+    <div class="modal-card modal-search">
+      <div class="refile-source-bar">
+        <span>移動項目：</span>
+        <strong id="refile-source-label"></strong>
+      </div>
+      <div class="search-input-wrap">
+        <span class="search-icon">↪</span>
+        <input id="refile-input" type="text" placeholder="輸入檔名或項目名稱篩選，或輸入新檔名建立新 .org 檔...">
+        <button class="icon-btn modal-close" data-modal="refile-modal" aria-label="關閉">Esc</button>
+      </div>
+      <div id="refile-results" class="search-results">
+        <div class="empty-hint">載入目標清單中...</div>
+      </div>
+      <div class="refile-footer-hint">
+        <kbd>↑</kbd>/<kbd>↓</kbd> 選擇目標・<kbd>Enter</kbd> 確認移動・輸入新名稱可直接建立新 .org 檔
+      </div>
+    </div>
+  </div>
+
   <!-- Shortcuts Modal -->
   <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
     <div class="modal-card modal-sm">
@@ -249,6 +275,7 @@
             <tr><td><kbd>Alt</kbd> + <kbd>←</kbd> / <kbd>→</kbd></td><td>升級 / 降級目前節點（含子樹）</td></tr>
             <tr><td><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></td><td>同層向上 / 向下移動子樹</td></tr>
             <tr><td><kbd>Alt</kbd> + <kbd>Enter</kbd></td><td>在下方新增同層事項</td></tr>
+            <tr><td><kbd>m</kbd></td><td>移動 / Reorg 選中項目至其他檔案或項目</td></tr>
             <tr><td><kbd>Ctrl</kbd> + <kbd>E</kbd></td><td>切換「大綱互動」與「原始 .org」模式</td></tr>
             <tr><td><kbd>Ctrl</kbd> + <kbd>S</kbd></td><td>在原始 .org 模式儲存檔案</td></tr>
             <tr><td><kbd>Ctrl</kbd> + <kbd>K</kbd></td><td>開啟跨檔快速搜尋</td></tr>

@@ -13,7 +13,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from org_parser import (
     OrgDocument,
@@ -21,8 +21,13 @@ from org_parser import (
     build_agenda,
     document_to_dict,
     extract_for_archive,
+    extract_subtree,
     format_timestamp,
+    get_outline_path,
+    get_subtree_range,
+    insert_subtree,
     parse_org,
+    refile_node_within_doc,
     search_documents,
     serialize_org,
 )
@@ -355,16 +360,12 @@ class OrgStorage:
         scheduled: Any = None,
         deadline: Any = None,
         body: str = "",
+        file_title: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Quick-capture a new entry into filename (defaults to inbox.org)."""
+        """Quick-capture a new entry into filename (creating it if needed)."""
         with self._lock:
             safe_name, path = self._resolve_org_path(filename)
-            if not path.is_file():
-                starter = (
-                    f"#+TITLE: {safe_name[:-4]}\n"
-                    "#+TODO: TODO WAITING | DONE\n\n"
-                )
-                _atomic_write_text(path, starter)
+            created_file = not path.is_file()
 
             def _apply(doc: OrgDocument) -> Tuple[OrgDocument, Optional[str]]:
                 return add_node(
@@ -377,7 +378,162 @@ class OrgStorage:
                     body=body,
                 )
 
-            return self.mutate_file(safe_name, _apply)
+            if created_file:
+                display_title = (file_title or safe_name[:-4]).strip()
+                doc = parse_org(
+                    f"#+TITLE: {display_title}\n"
+                    "#+TODO: TODO WAITING | DONE\n\n"
+                )
+                try:
+                    updated_doc, active_id = _apply(doc)
+                except ValueError as exc:
+                    raise ValidationError(str(exc)) from exc
+                _atomic_write_text(path, serialize_org(updated_doc))
+                res = self.read_file(safe_name)
+                res["active_node_id"] = active_id
+                res["created_file"] = True
+                return res
+
+            res = self.mutate_file(safe_name, _apply)
+            res["created_file"] = False
+            return res
+
+    def list_refile_targets(
+        self,
+        source_file: Optional[str] = None,
+        source_node_id: Optional[str] = None,
+        exclude_archive: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """List valid refile destinations (file top-levels and headings) across .org files."""
+        with self._lock:
+            safe_src: Optional[str] = None
+            if source_file:
+                safe_src = validate_org_filename(source_file)
+
+            targets: List[Dict[str, Any]] = []
+            for p in sorted(
+                self.data_dir.glob("*.org"),
+                key=lambda x: (x.name.lower() == "archive.org", x.name.lower()),
+            ):
+                if exclude_archive and p.name.lower() == "archive.org":
+                    continue
+                try:
+                    raw = p.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                doc = parse_org(raw)
+                targets.append(
+                    {
+                        "filename": p.name,
+                        "node_id": None,
+                        "level": 0,
+                        "title": p.name,
+                        "todo": "",
+                        "outline_path": [],
+                        "display_path": f"{p.name}（頂層）",
+                    }
+                )
+
+                excluded_indices: Set[int] = set()
+                if safe_src == p.name and source_node_id:
+                    for idx, node in enumerate(doc.nodes):
+                        if node.id == source_node_id:
+                            start, end = get_subtree_range(doc.nodes, idx)
+                            excluded_indices = set(range(start, end))
+                            break
+
+                for idx, node in enumerate(doc.nodes):
+                    if idx in excluded_indices:
+                        continue
+                    olpath = get_outline_path(doc.nodes, idx)
+                    targets.append(
+                        {
+                            "filename": p.name,
+                            "node_id": node.id,
+                            "level": node.level,
+                            "title": node.title,
+                            "todo": node.todo,
+                            "outline_path": olpath,
+                            "display_path": " › ".join([p.name, *olpath, node.title]),
+                        }
+                    )
+            return targets
+
+    def refile_node(
+        self,
+        source_file: str,
+        node_id: str,
+        target_file: str,
+        target_parent_id: Optional[str] = None,
+        expected_etag: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Move a node subtree to another file or under another heading."""
+        with self._lock:
+            safe_src, src_path = self._resolve_org_path(source_file)
+            safe_tgt, tgt_path = self._resolve_org_path(target_file)
+            src_raw = self._read_raw_text(src_path)
+            if expected_etag and compute_etag(src_raw) != expected_etag:
+                raise ConflictError("檔案已在外部被修改，請先重新載入後再移動")
+
+            src_doc = parse_org(src_raw)
+            clean_parent_id = str(target_parent_id).strip() if target_parent_id else None
+
+            if safe_src == safe_tgt:
+                try:
+                    updated_doc, moved_id = refile_node_within_doc(
+                        src_doc, node_id, target_parent_id=clean_parent_id
+                    )
+                except KeyError as exc:
+                    raise NotFoundError(str(exc)) from exc
+                except ValueError as exc:
+                    raise ValidationError(str(exc)) from exc
+
+                _atomic_write_text(src_path, serialize_org(updated_doc))
+                res = self.read_file(safe_src)
+                res["active_node_id"] = moved_id
+                res["refile"] = {
+                    "target_file": safe_tgt,
+                    "target_node_id": moved_id,
+                    "created_file": False,
+                }
+                return res
+
+            try:
+                updated_src_doc, subtree, next_src_active = extract_subtree(src_doc, node_id)
+            except KeyError as exc:
+                raise NotFoundError(str(exc)) from exc
+
+            created_file = not tgt_path.is_file()
+            if created_file:
+                if clean_parent_id is not None:
+                    raise ValidationError("新建立的檔案尚未包含指定父項目")
+                tgt_doc = parse_org(
+                    f"#+TITLE: {safe_tgt[:-4]}\n"
+                    "#+TODO: TODO WAITING | DONE\n\n"
+                )
+            else:
+                tgt_doc = parse_org(self._read_raw_text(tgt_path))
+
+            try:
+                updated_tgt_doc, moved_id = insert_subtree(
+                    tgt_doc, subtree, target_parent_id=clean_parent_id
+                )
+            except KeyError as exc:
+                raise NotFoundError(str(exc)) from exc
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+
+            # Write destination before removing from source for crash safety.
+            _atomic_write_text(tgt_path, serialize_org(updated_tgt_doc))
+            _atomic_write_text(src_path, serialize_org(updated_src_doc))
+            res = self.read_file(safe_src)
+            res["active_node_id"] = next_src_active
+            res["refile"] = {
+                "target_file": safe_tgt,
+                "target_node_id": moved_id,
+                "created_file": created_file,
+            }
+            return res
 
     def _load_all_docs(self) -> Dict[str, OrgDocument]:
         docs: Dict[str, OrgDocument] = {}

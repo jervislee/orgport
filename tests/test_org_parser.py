@@ -16,10 +16,13 @@ from org_parser import (  # noqa: E402
     delete_node,
     demote_node,
     extract_for_archive,
+    extract_subtree,
+    insert_subtree,
     move_node_down,
     move_node_up,
     parse_org,
     promote_node,
+    refile_node_within_doc,
     search_documents,
     serialize_org,
     toggle_checklist_item,
@@ -185,6 +188,74 @@ class TestOrgParser(unittest.TestCase):
         hits = search_documents({"inbox.org": inbox}, "client")
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["title"], "等待回覆")
+
+    def test_extract_and_insert_subtree_across_docs(self) -> None:
+        src = (
+            "* 來源專案\n"
+            "** TODO 要搬移的項目 :move:\n"
+            "SCHEDULED: <2026-12-06 Sun>\n"
+            ":PROPERTIES:\n"
+            ":CUSTOM_ID: mv-1\n"
+            ":END:\n"
+            "內文說明\n"
+            "*** 子步驟\n"
+            "* 留下來的項目\n"
+        )
+        src_doc = parse_org(src)
+        updated_src, subtree, next_id = extract_subtree(src_doc, "n1")
+        self.assertEqual([n.title for n in updated_src.nodes], ["來源專案", "留下來的項目"])
+        self.assertEqual(next_id, "n1")
+        self.assertEqual([n.title for n in subtree], ["要搬移的項目", "子步驟"])
+
+        # Insert at root -> rebases levels 2, 3 -> 1, 2
+        root_tgt, moved_id = insert_subtree(parse_org("* 既有\n"), subtree, target_parent_id=None)
+        self.assertEqual(moved_id, "n1")
+        self.assertEqual(
+            [(n.level, n.title) for n in root_tgt.nodes],
+            [(1, "既有"), (1, "要搬移的項目"), (2, "子步驟")],
+        )
+        self.assertEqual(root_tgt.nodes[1].tags, ["move"])
+        self.assertEqual(root_tgt.nodes[1].body, "內文說明")
+        self.assertIn(":CUSTOM_ID: mv-1", root_tgt.nodes[1].properties_lines)
+        self.assertEqual(root_tgt.nodes[1].scheduled["date"], "2026-12-06")
+
+        # Insert under a level-2 parent -> rebases levels 2, 3 -> 3, 4
+        nested_src = parse_org("* 章節\n** 目標父項\n* 另一章節\n")
+        nested_tgt, moved_nested_id = insert_subtree(nested_src, subtree, target_parent_id="n1")
+        self.assertEqual(moved_nested_id, "n2")
+        self.assertEqual(
+            [(n.level, n.title) for n in nested_tgt.nodes],
+            [(1, "章節"), (2, "目標父項"), (3, "要搬移的項目"), (4, "子步驟"), (1, "另一章節")],
+        )
+
+    def test_refile_node_within_doc(self) -> None:
+        doc = parse_org(
+            "* 專案 A\n"
+            "** 子任務 A1\n"
+            "*** 孫任務 A1a\n"
+            "* 專案 B\n"
+        )
+        # Move A1 subtree under 專案 B
+        moved_doc, moved_id = refile_node_within_doc(doc, "n1", target_parent_id="n3")
+        self.assertEqual(
+            [(n.level, n.title) for n in moved_doc.nodes],
+            [(1, "專案 A"), (1, "專案 B"), (2, "子任務 A1"), (3, "孫任務 A1a")],
+        )
+        self.assertEqual(moved_id, "n2")
+
+        # Move 子任務 A1 back to document root
+        root_doc, root_id = refile_node_within_doc(moved_doc, "n2", target_parent_id=None)
+        self.assertEqual(
+            [(n.level, n.title) for n in root_doc.nodes],
+            [(1, "專案 A"), (1, "專案 B"), (1, "子任務 A1"), (2, "孫任務 A1a")],
+        )
+        self.assertEqual(root_id, "n2")
+
+        # Cannot move a node into itself or its own descendant
+        with self.assertRaises(ValueError):
+            refile_node_within_doc(root_doc, "n2", target_parent_id="n2")
+        with self.assertRaises(ValueError):
+            refile_node_within_doc(root_doc, "n2", target_parent_id="n3")
 
 
 if __name__ == "__main__":

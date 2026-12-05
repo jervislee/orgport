@@ -832,6 +832,92 @@ def extract_for_archive(
     return new_doc, archived_text
 
 
+def _rebase_subtree_levels(subtree: List[OrgNode], desired_root_level: int) -> None:
+    """Shift a subtree's headline levels so its root sits at desired_root_level."""
+    delta = desired_root_level - subtree[0].level
+    for item in subtree:
+        item.level = max(1, item.level + delta)
+
+
+def extract_subtree(
+    doc: OrgDocument, node_id: str
+) -> Tuple[OrgDocument, List[OrgNode], Optional[str]]:
+    """Remove a node subtree from doc and return (updated_doc, subtree, next_active_id)."""
+    new_doc = copy.deepcopy(doc)
+    idx = _find_node_index(new_doc, node_id)
+    start, end = get_subtree_range(new_doc.nodes, idx)
+    subtree = copy.deepcopy(new_doc.nodes[start:end])
+    del new_doc.nodes[start:end]
+    reassign_ids(new_doc)
+    next_active_id = (
+        new_doc.nodes[min(start, len(new_doc.nodes) - 1)].id
+        if new_doc.nodes
+        else None
+    )
+    return new_doc, subtree, next_active_id
+
+
+def insert_subtree(
+    doc: OrgDocument,
+    subtree: List[OrgNode],
+    target_parent_id: Optional[str] = None,
+) -> Tuple[OrgDocument, str]:
+    """Insert a subtree into doc at root or under target_parent_id and rebase levels."""
+    if not subtree:
+        raise ValueError("Subtree cannot be empty")
+    new_doc = copy.deepcopy(doc)
+    cloned = copy.deepcopy(subtree)
+
+    if target_parent_id is None:
+        insert_idx = len(new_doc.nodes)
+        desired_root_level = 1
+    else:
+        p_idx = _find_node_index(new_doc, target_parent_id)
+        _, insert_idx = get_subtree_range(new_doc.nodes, p_idx)
+        desired_root_level = new_doc.nodes[p_idx].level + 1
+
+    _rebase_subtree_levels(cloned, desired_root_level)
+    moved_root = cloned[0]
+    new_doc.nodes[insert_idx:insert_idx] = cloned
+    reassign_ids(new_doc)
+    return new_doc, moved_root.id
+
+
+def refile_node_within_doc(
+    doc: OrgDocument,
+    node_id: str,
+    target_parent_id: Optional[str] = None,
+) -> Tuple[OrgDocument, str]:
+    """Move a node subtree to root or under target_parent_id within the same document."""
+    new_doc = copy.deepcopy(doc)
+    src_idx = _find_node_index(new_doc, node_id)
+    src_start, src_end = get_subtree_range(new_doc.nodes, src_idx)
+
+    target_marker: Optional[OrgNode] = None
+    if target_parent_id is not None:
+        tgt_idx = _find_node_index(new_doc, target_parent_id)
+        if src_start <= tgt_idx < src_end:
+            raise ValueError("無法將項目移動到自己或自己的子項目底下")
+        target_marker = new_doc.nodes[tgt_idx]
+
+    subtree = new_doc.nodes[src_start:src_end]
+    del new_doc.nodes[src_start:src_end]
+
+    if target_marker is not None:
+        new_tgt_idx = new_doc.nodes.index(target_marker)
+        _, insert_idx = get_subtree_range(new_doc.nodes, new_tgt_idx)
+        desired_root_level = target_marker.level + 1
+    else:
+        insert_idx = len(new_doc.nodes)
+        desired_root_level = 1
+
+    _rebase_subtree_levels(subtree, desired_root_level)
+    moved_root = subtree[0]
+    new_doc.nodes[insert_idx:insert_idx] = subtree
+    reassign_ids(new_doc)
+    return new_doc, moved_root.id
+
+
 def _effective_agenda_date(node: OrgNode) -> Optional[Tuple[str, str]]:
     """Return earliest relevant date tuple (YYYY-MM-DD, kind) for agenda sorting."""
     candidates: List[Tuple[str, str]] = []

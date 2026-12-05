@@ -191,6 +191,17 @@ class OrgPortHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"results": self.storage.search(query)})
                 return
 
+            if path == "/api/refile-targets":
+                qs = parse_qs(parsed.query)
+                source_file = qs.get("source_file", [None])[0]
+                source_node_id = qs.get("source_node_id", [None])[0]
+                targets = self.storage.list_refile_targets(
+                    source_file=source_file,
+                    source_node_id=source_node_id,
+                )
+                self._send_json(HTTPStatus.OK, {"targets": targets})
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到路徑"})
         except Exception as exc:
             self._handle_exception(exc)
@@ -216,6 +227,7 @@ class OrgPortHandler(BaseHTTPRequestHandler):
                 scheduled = data.get("scheduled")
                 deadline = data.get("deadline")
                 body = str(data.get("body") or "")
+                file_title = data.get("file_title")
                 res = self.storage.capture(
                     title=title,
                     todo=todo,
@@ -223,6 +235,7 @@ class OrgPortHandler(BaseHTTPRequestHandler):
                     scheduled=scheduled,
                     deadline=deadline,
                     body=body,
+                    file_title=file_title,
                 )
                 self._send_json(HTTPStatus.CREATED, res)
                 return
@@ -285,6 +298,19 @@ class OrgPortHandler(BaseHTTPRequestHandler):
 
                     if action == "archive":
                         res = self.storage.archive_node(fname, node_id, expected_etag=etag)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+
+                    if action == "refile":
+                        target_file = str(data.get("target_file") or "")
+                        target_parent_id = data.get("target_parent_id") or None
+                        res = self.storage.refile_node(
+                            fname,
+                            node_id,
+                            target_file=target_file,
+                            target_parent_id=target_parent_id,
+                            expected_etag=etag,
+                        )
                         self._send_json(HTTPStatus.OK, res)
                         return
 

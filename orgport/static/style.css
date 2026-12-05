@@ -1128,7 +1128,72 @@ code {
   gap: 10px;
 }
 
-/* Search Modal */
+.capture-newfile-row {
+  background: var(--bg);
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.form-hint {
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 16px;
+}
+
+/* Search & Refile Modals */
+.refile-source-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 16px;
+  background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--muted);
+}
+.refile-source-bar strong {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.refile-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.refile-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.refile-badge.is-root {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(46, 93, 135, 0.25);
+}
+.refile-badge.is-new {
+  background: var(--done-bg);
+  color: var(--done);
+  border-color: rgba(59, 122, 87, 0.28);
+}
+
+.refile-footer-hint {
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 12px;
+  color: var(--muted);
+}
 .search-input-wrap {
   display: flex;
   align-items: center;

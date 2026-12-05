@@ -224,6 +224,157 @@ class TestOrgPortAPI(unittest.TestCase):
         status, _, _ = self._request("GET", "/assets/..%2Finbox.org")
         self.assertEqual(status, 400)
 
+    def test_capture_creates_new_cjk_file_and_rejects_empty_title_without_orphan(self) -> None:
+        status, cap_res = self._json(
+            "POST",
+            "/api/capture",
+            {
+                "title": "新檔案第一筆收件",
+                "todo": "TODO",
+                "filename": "新收件測試",
+                "body": "直接建立目標檔",
+            },
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(cap_res["filename"], "新收件測試.org")
+        self.assertTrue(cap_res["created_file"])
+        self.assertEqual(len(cap_res["nodes"]), 1)
+        self.assertEqual(cap_res["nodes"][0]["title"], "新檔案第一筆收件")
+        self.assertTrue((self.data_dir / "新收件測試.org").is_file())
+
+        # Empty title must fail with 400 and leave no orphan file on disk
+        status, _ = self._json(
+            "POST",
+            "/api/capture",
+            {"title": "   ", "todo": "TODO", "filename": "不該建立"},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse((self.data_dir / "不該建立.org").exists())
+
+    def test_refile_targets_and_refile_actions(self) -> None:
+        # Ensure archive.org exists so we verify it is excluded from refile targets
+        status, proj_doc = self._json("GET", "/api/files/projects.org")
+        self.assertEqual(status, 200)
+        status, _ = self._json(
+            "POST",
+            "/api/files/projects.org/nodes/n1/action",
+            {"action": "archive", "etag": proj_doc["etag"]},
+        )
+        self.assertEqual(status, 200)
+
+        # Re-read projects.org (now n0 has child n1)
+        status, proj_doc = self._json("GET", "/api/files/projects.org")
+        self.assertEqual(status, 200)
+        proj_etag = proj_doc["etag"]
+
+        # GET /api/refile-targets excluding n0 and its subtree (n0, n1) and archive.org
+        status, targets_res = self._json(
+            "GET",
+            "/api/refile-targets?source_file=projects.org&source_node_id=n0",
+        )
+        self.assertEqual(status, 200)
+        targets = targets_res["targets"]
+        self.assertFalse(any(t["filename"].lower() == "archive.org" for t in targets))
+        self.assertFalse(
+            any(t["filename"] == "projects.org" and t["node_id"] in ("n0", "n1") for t in targets)
+        )
+        self.assertTrue(
+            any(t["filename"] == "projects.org" and t["node_id"] is None for t in targets)
+        )
+        self.assertTrue(
+            any(t["filename"] == "inbox.org" and t["node_id"] == "n0" for t in targets)
+        )
+
+        # Cross-file refile of projects.org n0 (with child n1) under personal.org n0
+        status, refile_res = self._json(
+            "POST",
+            "/api/files/projects.org/nodes/n0/action",
+            {
+                "action": "refile",
+                "target_file": "personal.org",
+                "target_parent_id": "n0",
+                "etag": proj_etag,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(refile_res["filename"], "projects.org")
+        self.assertEqual(len(refile_res["nodes"]), 0)
+        self.assertEqual(refile_res["refile"]["target_file"], "personal.org")
+        self.assertFalse(refile_res["refile"]["created_file"])
+        moved_id = refile_res["refile"]["target_node_id"]
+
+        status, personal_doc = self._json("GET", "/api/files/personal.org")
+        self.assertEqual(status, 200)
+        moved_node = next(n for n in personal_doc["nodes"] if n["id"] == moved_id)
+        self.assertEqual(moved_node["level"], 2)
+        self.assertEqual(moved_node["parent_id"], "n0")
+        self.assertTrue(moved_node["has_children"])
+
+        # Same-file refile into own descendant -> 400
+        old_personal_etag = personal_doc["etag"]
+        status, _ = self._json(
+            "POST",
+            f"/api/files/personal.org/nodes/{moved_id}/action",
+            {
+                "action": "refile",
+                "target_file": "personal.org",
+                "target_parent_id": "n2",
+                "etag": old_personal_etag,
+            },
+        )
+        self.assertEqual(status, 400)
+
+        # Valid same-file refile under sibling heading (n3) -> 200
+        status, same_res = self._json(
+            "POST",
+            f"/api/files/personal.org/nodes/{moved_id}/action",
+            {
+                "action": "refile",
+                "target_file": "personal.org",
+                "target_parent_id": "n3",
+                "etag": old_personal_etag,
+            },
+        )
+        self.assertEqual(status, 200)
+        moved_id = same_res["refile"]["target_node_id"]
+        personal_doc = same_res
+        self.assertEqual(
+            next(n for n in personal_doc["nodes"] if n["id"] == moved_id)["parent_id"],
+            "n1",
+        )
+
+        # Cross-file refile of moved_id (with child) to a brand-new CJK file
+        status, newfile_res = self._json(
+            "POST",
+            f"/api/files/personal.org/nodes/{moved_id}/action",
+            {
+                "action": "refile",
+                "target_file": "專題整理",
+                "etag": personal_doc["etag"],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(newfile_res["refile"]["target_file"], "專題整理.org")
+        self.assertTrue(newfile_res["refile"]["created_file"])
+        self.assertTrue((self.data_dir / "專題整理.org").is_file())
+
+        encoded_new = urllib.parse.quote("專題整理.org")
+        status, newfile_doc = self._json("GET", f"/api/files/{encoded_new}")
+        self.assertEqual(status, 200)
+        self.assertEqual([(n["level"], n["id"]) for n in newfile_doc["nodes"]], [(1, "n0"), (2, "n1")])
+
+        # Stale ETag on personal.org must fail with 409
+        status, _ = self._json(
+            "POST",
+            "/api/files/personal.org/nodes/n0/action",
+            {
+                "action": "refile",
+                "target_file": "inbox.org",
+                "etag": personal_doc["etag"],
+            },
+        )
+        self.assertEqual(status, 409)
+
 
 if __name__ == "__main__":
     unittest.main()
