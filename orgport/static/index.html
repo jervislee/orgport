@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OrgPort — Portable Org-mode 任務與筆記</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="側邊導覽列">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L14.8 8.5L22 9.3L16.5 14L18.2 21L12 17.3L5.8 21L7.5 14L2 9.3L9.2 8.5L12 2Z"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">OrgPort</span>
+          <span class="brand-sub">Portable Org-mode</span>
+        </div>
+        <button id="btn-close-sidebar" class="icon-btn mobile-only" title="關閉側欄" aria-label="關閉側欄">✕</button>
+      </div>
+
+      <div class="sidebar-actions">
+        <button id="btn-quick-capture" class="btn btn-primary btn-block" title="Ctrl+Shift+C">
+          <span>＋ 快速收件</span>
+          <kbd>Ctrl+Shift+C</kbd>
+        </button>
+        <button id="btn-open-search" class="btn btn-ghost btn-block search-trigger" title="Ctrl+K">
+          <span>🔍 搜尋全部檔案</span>
+          <kbd>Ctrl+K</kbd>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-section">
+          <button id="nav-agenda" class="nav-item active" data-view="agenda">
+            <span class="nav-icon">📅</span>
+            <span class="nav-label">Agenda 總覽</span>
+            <span id="agenda-badge" class="nav-count hidden">0</span>
+          </button>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-header">
+            <span>Org 檔案</span>
+            <button id="btn-new-file" class="icon-btn" title="新增 .org 檔案" aria-label="新增檔案">＋</button>
+          </div>
+          <ul id="file-list" class="file-list"></ul>
+        </div>
+
+        <div id="archive-section" class="nav-section hidden">
+          <div class="nav-header">
+            <span>封存紀錄</span>
+          </div>
+          <ul id="archive-list" class="file-list"></ul>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-shortcuts" class="btn btn-ghost btn-sm" title="鍵盤快捷鍵說明 (?)">
+          ⌨️ 快捷鍵說明 <kbd>?</kbd>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-open-sidebar" class="icon-btn mobile-only" title="開啟側欄" aria-label="開啟側欄">☰</button>
+          <div class="view-heading">
+            <h1 id="view-title">Agenda 總覽</h1>
+            <span id="view-subtitle" class="view-subtitle"></span>
+          </div>
+        </div>
+        <div id="file-toolbar" class="topbar-actions hidden">
+          <button id="btn-fold-cycle" class="btn btn-outline btn-sm" title="全域折疊切換 (Shift+Tab)">展開 / 收合</button>
+          <button id="btn-add-root" class="btn btn-outline btn-sm" title="新增頂層項目">＋ 新增項目</button>
+          <button id="btn-toggle-raw" class="btn btn-outline btn-sm" title="切換原始 .org 編輯器 (Ctrl+E)">
+            <span id="toggle-raw-label">檢視原始 .org</span>
+            <kbd>Ctrl+E</kbd>
+          </button>
+          <button id="btn-save-raw" class="btn btn-primary btn-sm hidden" title="儲存原始檔案 (Ctrl+S)">儲存 .org</button>
+        </div>
+      </header>
+
+      <!-- Main Content Container -->
+      <div id="workspace-scroll" class="workspace-scroll">
+        <!-- Agenda View -->
+        <section id="agenda-view" class="content-container"></section>
+
+        <!-- Outline View -->
+        <section id="outline-view" class="content-container hidden"></section>
+
+        <!-- Raw .org Editor View -->
+        <section id="raw-view" class="content-container raw-container hidden">
+          <div class="raw-toolbar">
+            <span class="raw-hint">提示：可直接編輯標準 Org-mode 純文字，支援按 <kbd>Ctrl+V</kbd> 貼上圖片或拖曳圖片至此插入 <code>[[file:assets/...]]</code>，按 <kbd>Ctrl+S</kbd> 儲存。</span>
+            <div class="raw-toolbar-btns">
+              <button id="btn-raw-upload-img" class="btn btn-ghost btn-sm" type="button">🖼️ 插入圖片</button>
+            </div>
+          </div>
+          <textarea id="raw-editor" class="raw-editor" spellcheck="false" placeholder="* TODO 在此編輯原始 .org 內容..."></textarea>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Date Picker Popover -->
+  <div id="date-popover" class="popover hidden" role="dialog" aria-label="設定排程與期限">
+    <div class="popover-header">
+      <strong id="date-popover-title">設定日期</strong>
+      <button id="btn-close-date-popover" class="icon-btn" aria-label="關閉">✕</button>
+    </div>
+    <div class="popover-body">
+      <div class="date-field">
+        <label for="input-scheduled">SCHEDULED（排程日）</label>
+        <div class="date-row">
+          <input id="input-scheduled" type="date">
+          <button type="button" class="btn btn-ghost btn-xs" data-clear="scheduled">清除</button>
+        </div>
+        <div class="quick-dates" data-target="scheduled">
+          <button type="button" class="chip-btn" data-offset="0">今天</button>
+          <button type="button" class="chip-btn" data-offset="1">明天</button>
+          <button type="button" class="chip-btn" data-offset="next-monday">下週一</button>
+        </div>
+      </div>
+      <div class="date-field">
+        <label for="input-deadline">DEADLINE（截止日）</label>
+        <div class="date-row">
+          <input id="input-deadline" type="date">
+          <button type="button" class="btn btn-ghost btn-xs" data-clear="deadline">清除</button>
+        </div>
+        <div class="quick-dates" data-target="deadline">
+          <button type="button" class="chip-btn" data-offset="0">今天</button>
+          <button type="button" class="chip-btn" data-offset="1">明天</button>
+          <button type="button" class="chip-btn" data-offset="next-monday">下週一</button>
+        </div>
+      </div>
+    </div>
+    <div class="popover-footer">
+      <button id="btn-save-dates" type="button" class="btn btn-primary btn-sm">套用日期</button>
+    </div>
+  </div>
+
+  <!-- Quick Capture Modal -->
+  <div id="capture-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="capture-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="capture-modal-title">快速收件（Quick Capture）</h2>
+        <button class="icon-btn modal-close" data-modal="capture-modal" aria-label="關閉">✕</button>
+      </div>
+      <form id="capture-form" class="modal-body">
+        <div class="form-group">
+          <label for="capture-title">待辦標題</label>
+          <input id="capture-title" type="text" required placeholder="例如：整理週報、預約牙醫...">
+        </div>
+        <div class="form-row-3">
+          <div class="form-group">
+            <label for="capture-todo">狀態</label>
+            <select id="capture-todo">
+              <option value="TODO" selected>TODO</option>
+              <option value="WAITING">WAITING</option>
+              <option value="">無狀態（純筆記）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="capture-file">目標檔案</label>
+            <select id="capture-file"></select>
+          </div>
+          <div class="form-group">
+            <label for="capture-scheduled">排程日（選填）</label>
+            <input id="capture-scheduled" type="date">
+          </div>
+        </div>
+        <div class="form-group">
+          <div class="label-row">
+            <label for="capture-body">筆記內容 / Checklist（支援 <kbd>Ctrl+V</kbd> 貼上或拖曳圖片）</label>
+            <button id="btn-capture-img" type="button" class="btn btn-ghost btn-xs">🖼️ 插入圖片</button>
+          </div>
+          <textarea id="capture-body" rows="5" placeholder="- [ ] 子項目 1&#10;補充說明或貼上截圖..."></textarea>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost modal-close" data-modal="capture-modal">取消</button>
+          <button type="submit" class="btn btn-primary">加入收件匣</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New File Modal -->
+  <div id="newfile-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="newfile-modal-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h2 id="newfile-modal-title">新增 .org 檔案</h2>
+        <button class="icon-btn modal-close" data-modal="newfile-modal" aria-label="關閉">✕</button>
+      </div>
+      <form id="newfile-form" class="modal-body">
+        <div class="form-group">
+          <label for="newfile-name">檔案名稱（將自動加上 .org）</label>
+          <input id="newfile-name" type="text" required placeholder="例如：work 或 學習筆記">
+        </div>
+        <div class="form-group">
+          <label for="newfile-title">文件標題（#+TITLE:，選填）</label>
+          <input id="newfile-title" type="text" placeholder="留空則使用檔名">
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost modal-close" data-modal="newfile-modal">取消</button>
+          <button type="submit" class="btn btn-primary">建立檔案</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Search Modal -->
+  <div id="search-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="search-input">
+    <div class="modal-card modal-search">
+      <div class="search-input-wrap">
+        <span class="search-icon">🔍</span>
+        <input id="search-input" type="text" placeholder="搜尋所有 .org 標題、筆記內容或 :tag: ...">
+        <button class="icon-btn modal-close" data-modal="search-modal" aria-label="關閉">Esc</button>
+      </div>
+      <div id="search-results" class="search-results">
+        <div class="empty-hint">輸入關鍵字開始跨檔搜尋</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Modal -->
+  <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h2 id="shortcuts-modal-title">鍵盤快捷鍵速查</h2>
+        <button class="icon-btn modal-close" data-modal="shortcuts-modal" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body">
+        <table class="shortcut-table">
+          <tbody>
+            <tr><td><kbd>Tab</kbd></td><td>折疊 / 展開目前選中節點</td></tr>
+            <tr><td><kbd>Shift</kbd> + <kbd>Tab</kbd></td><td>全域循環切換折疊狀態</td></tr>
+            <tr><td><kbd>Alt</kbd> + <kbd>←</kbd> / <kbd>→</kbd></td><td>升級 / 降級目前節點（含子樹）</td></tr>
+            <tr><td><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></td><td>同層向上 / 向下移動子樹</td></tr>
+            <tr><td><kbd>Alt</kbd> + <kbd>Enter</kbd></td><td>在下方新增同層事項</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>E</kbd></td><td>切換「大綱互動」與「原始 .org」模式</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>S</kbd></td><td>在原始 .org 模式儲存檔案</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>K</kbd></td><td>開啟跨檔快速搜尋</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd></td><td>開啟 Quick Capture 快速收件</td></tr>
+            <tr><td><kbd>Ctrl</kbd> + <kbd>V</kbd>（編輯中）</td><td>直接貼上剪貼簿圖片並自動存成資產</td></tr>
+            <tr><td><kbd>?</kbd></td><td>開啟此快捷鍵視窗</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div id="lightbox-modal" class="lightbox-backdrop hidden" role="dialog" aria-modal="true" aria-label="圖片放大檢視">
+    <button id="btn-close-lightbox" class="lightbox-close" aria-label="關閉預覽">✕</button>
+    <div class="lightbox-inner">
+      <img id="lightbox-img" src="" alt="放大圖片">
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+  </div>
+
+  <!-- Hidden reusable file input for image upload -->
+  <input id="hidden-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/webp" class="hidden">
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
