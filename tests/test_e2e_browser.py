@@ -1,0 +1,303 @@
+"""Real headless Chromium/Edge UI & Keyboard End-to-End (E2E) tests for OrgPort."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "orgport"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from app import create_server  # noqa: E402
+from cdp_helper import HeadlessBrowser, find_chromium_binary  # noqa: E402
+
+BROWSER_BIN = find_chromium_binary()
+
+TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
+@unittest.skipUnless(BROWSER_BIN, "系統未安裝 Edge 或 Chrome，略過瀏覽器 UI E2E 測試")
+class TestOrgPortBrowserE2E(unittest.TestCase):
+    browser: HeadlessBrowser
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.browser = HeadlessBrowser(BROWSER_BIN)
+        cls.browser.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.browser.close()
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp_dir.name)
+        self.server = create_server(host="127.0.0.1", port=0, data_dir=self.data_dir, auto_port=False)
+        host, port = self.server.server_address
+        self.base_url = f"http://{host}:{port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.browser.clear_errors()
+
+    def tearDown(self) -> None:
+        try:
+            self.assertEqual(self.browser.console_errors, [], "瀏覽器 console 出現錯誤")
+            self.assertEqual(self.browser.page_exceptions, [], "瀏覽器頁面發生未捕捉例外")
+        finally:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=2)
+            self.tmp_dir.cleanup()
+
+    def _open_home_ready(self) -> None:
+        self.browser.navigate(self.base_url)
+        self.browser.wait_for(
+            'document.querySelectorAll("#file-list .file-row").length >= 3 && '
+            'document.querySelectorAll("#agenda-view .agenda-group").length >= 1'
+        )
+
+    def test_initial_load_agenda_and_arrow_navigation(self) -> None:
+        self._open_home_ready()
+
+        file_names = self.browser.eval(
+            'Array.from(document.querySelectorAll("#file-list .file-name")).map(el => el.textContent)'
+        )
+        self.assertEqual(set(file_names), {"inbox.org", "personal.org", "projects.org"})
+
+        # ArrowLeft from Agenda content enters sidebar focus
+        self.browser.press_key("ArrowLeft")
+        self.browser.wait_for('document.querySelector(".app-shell").classList.contains("focus-sidebar")')
+
+        # ArrowDown across inbox -> personal -> projects.org previews projects.org in outline
+        self.browser.press_key("ArrowDown")
+        self.browser.wait_for('document.querySelector("#view-title").textContent === "inbox.org"')
+        self.browser.press_key("ArrowDown")
+        self.browser.press_key("ArrowDown")
+        self.browser.wait_for('document.querySelector("#view-title").textContent === "projects.org"')
+
+        # ArrowRight enters outline content focus with n0 selected
+        self.browser.press_key("ArrowRight")
+        self.browser.wait_for(
+            '!document.querySelector(".app-shell").classList.contains("focus-sidebar") && '
+            'document.querySelector(".org-node.selected")?.dataset.nodeId === "n0"'
+        )
+
+        # ArrowLeft folds n0 (has_children=true); ArrowRight unfolds n0; ArrowRight again enters n1
+        self.browser.press_key("ArrowLeft")
+        self.browser.wait_for('document.querySelectorAll(".org-node").length === 1')
+        self.browser.press_key("ArrowRight")
+        self.browser.wait_for('document.querySelectorAll(".org-node").length === 3')
+        self.browser.press_key("ArrowRight")
+        self.browser.wait_for(
+            'document.querySelector(".org-node.selected")?.dataset.nodeId === "n1"'
+        )
+
+        # ArrowDown moves to n2, ArrowUp moves back to n1
+        self.browser.press_key("ArrowDown")
+        self.browser.wait_for('document.querySelector(".org-node.selected")?.dataset.nodeId === "n2"')
+        self.browser.press_key("ArrowUp")
+        self.browser.wait_for('document.querySelector(".org-node.selected")?.dataset.nodeId === "n1"')
+
+    def test_shortcuts_edit_notes_schedule_deadline_and_delete(self) -> None:
+        self._open_home_ready()
+        self.browser.eval('document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()')
+        self.browser.wait_for(
+            'document.querySelector("#view-title").textContent === "inbox.org" && '
+            'document.querySelector(".org-node.selected")?.dataset.nodeId === "n0"'
+        )
+
+        # Press 'e' -> enters note editor and focuses textarea
+        self.browser.press_key("e")
+        self.browser.wait_for(
+            'document.activeElement && document.activeElement.classList.contains("body-textarea")'
+        )
+        self.browser.type_text("\nE2E_NOTE_APPENDED")
+        self.browser.press_key("Enter", ctrl=True)
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"]")?.textContent.includes("E2E_NOTE_APPENDED") && '
+            '!document.querySelector(".body-textarea")'
+        )
+
+        # Press 's' -> opens Date Popover focused on #input-scheduled
+        self.browser.press_key("s")
+        self.browser.wait_for(
+            '!document.querySelector("#date-popover").classList.contains("hidden") && '
+            'document.activeElement?.id === "input-scheduled"'
+        )
+        self.browser.eval('document.getElementById("input-scheduled").value = "2026-12-20"')
+        self.browser.press_key("Enter")
+        self.browser.wait_for(
+            'document.querySelector("#date-popover").classList.contains("hidden") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-20")'
+        )
+
+        # Press 'd' -> opens Date Popover focused on #input-deadline
+        self.browser.press_key("d")
+        self.browser.wait_for(
+            '!document.querySelector("#date-popover").classList.contains("hidden") && '
+            'document.activeElement?.id === "input-deadline"'
+        )
+        self.browser.eval('document.getElementById("input-deadline").value = "2026-12-24"')
+        self.browser.press_key("Enter")
+        self.browser.wait_for(
+            'document.querySelector("#date-popover").classList.contains("hidden") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-24")'
+        )
+
+        # Reload page & verify notes, scheduled, deadline persisted to disk
+        self.browser.navigate(self.base_url)
+        self.browser.wait_for('document.querySelectorAll("#file-list .file-row").length >= 3')
+        self.browser.eval('document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()')
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"]")?.textContent.includes("E2E_NOTE_APPENDED") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-24")'
+        )
+
+        # Ctrl+D with confirm() -> deletes node n0 (leaving only 1 node in inbox.org)
+        self.browser.eval("window.confirm = () => true")
+        self.browser.press_key("d", ctrl=True)
+        self.browser.wait_for('document.querySelectorAll("#outline-view .org-node").length === 1')
+
+    def test_quick_capture_new_file_and_refile_jump(self) -> None:
+        self._open_home_ready()
+
+        # Open Quick Capture with Ctrl+Shift+C
+        self.browser.press_key("C", code="KeyC", ctrl=True, shift=True)
+        self.browser.wait_for('!document.getElementById("capture-modal").classList.contains("hidden")')
+
+        # Choose "+ 新增 .org 檔案..."
+        self.browser.eval(
+            'const s = document.getElementById("capture-file");'
+            's.value = "__new__";'
+            's.dispatchEvent(new Event("change", { bubbles: true }));'
+        )
+        self.browser.wait_for(
+            '!document.getElementById("capture-newfile-row").classList.contains("hidden") && '
+            'document.activeElement?.id === "capture-new-filename"'
+        )
+        self.browser.type_text("端對端新檔")
+        self.browser.eval('document.getElementById("capture-title").focus()')
+        self.browser.type_text("瀏覽器建立的新待辦")
+        self.browser.eval('document.getElementById("capture-form").requestSubmit()')
+
+        self.browser.wait_for(
+            'document.getElementById("capture-modal").classList.contains("hidden") && '
+            'Array.from(document.querySelectorAll("#file-list .file-name")).some(e => e.textContent === "端對端新檔.org")'
+        )
+
+        # Open inbox.org, select n0, press 'm' to refile into 端對端新檔.org
+        self.browser.eval('document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()')
+        self.browser.wait_for('document.querySelector("#view-title").textContent === "inbox.org"')
+        moved_title = self.browser.eval(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-title")?.textContent'
+        )
+
+        self.browser.press_key("m")
+        self.browser.wait_for(
+            '!document.getElementById("refile-modal").classList.contains("hidden") && '
+            'document.querySelectorAll("#refile-results .search-result-item").length > 0'
+        )
+        self.browser.type_text("端對端新檔")
+        self.browser.wait_for(
+            'document.querySelectorAll("#refile-results .search-result-item").length >= 1 && '
+            'document.querySelector("#refile-results .search-result-item.active")?.textContent.includes("端對端新檔.org")'
+        )
+        self.browser.press_key("Enter")
+
+        # Toast shows "前往查看" button; clicking jumps to 端對端新檔.org
+        self.browser.wait_for(
+            'document.getElementById("refile-modal").classList.contains("hidden") && '
+            'document.querySelector("#toast-container .toast button") !== null'
+        )
+        self.browser.eval('document.querySelector("#toast-container .toast button").click()')
+        self.browser.wait_for(
+            'document.querySelector("#view-title").textContent === "端對端新檔.org" && '
+            f'document.querySelector("#outline-view")?.textContent.includes({json.dumps(moved_title)})'
+        )
+
+    def test_raw_editor_search_and_inline_image_lightbox(self) -> None:
+        self._open_home_ready()
+
+        # Upload a PNG image via API and add a node referencing it
+        uploaded = self.browser.eval(
+            f"""(async () => {{
+                const bytes = Uint8Array.from(atob({json.dumps(TINY_PNG_B64)}), c => c.charCodeAt(0));
+                const asset = await fetch("/api/assets", {{
+                    method: "POST",
+                    headers: {{ "Content-Type": "image/png", "X-Filename": "ui_e2e.png", "X-OrgPort-Client": "1" }},
+                    body: bytes
+                }}).then(r => r.json());
+                const doc = await fetch("/api/files/inbox.org").then(r => r.json());
+                await fetch("/api/files/inbox.org/nodes", {{
+                    method: "POST",
+                    headers: {{ "Content-Type": "application/json", "X-OrgPort-Client": "1" }},
+                    body: JSON.stringify({{
+                        title: "圖片展示與搜尋項目",
+                        todo: "TODO",
+                        body: "含關鍵詞 img_e2e_kw\\n" + asset.org_link,
+                        etag: doc.etag
+                    }})
+                }});
+                return asset;
+            }})()"""
+        )
+        self.assertTrue(uploaded["url"].startswith("/assets/"))
+
+        # Navigate to inbox.org and verify inline thumbnail renders cleanly (naturalWidth > 0)
+        self.browser.eval('document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()')
+        self.browser.wait_for(
+            '(() => { const img = document.querySelector(".org-image-thumb"); '
+            'return img && img.complete && img.naturalWidth > 0; })()'
+        )
+
+        # Click image -> Lightbox opens; press Escape -> closes
+        self.browser.eval('document.querySelector(".org-image-thumb").click()')
+        self.browser.wait_for('!document.getElementById("lightbox-modal").classList.contains("hidden")')
+        self.browser.press_key("Escape")
+        self.browser.wait_for('document.getElementById("lightbox-modal").classList.contains("hidden")')
+
+        # Ctrl+E switches to raw editor, edit raw text, Ctrl+S saves, Ctrl+E returns to outline
+        self.browser.press_key("e", ctrl=True)
+        self.browser.wait_for('!document.getElementById("raw-view").classList.contains("hidden")')
+        self.browser.eval(
+            'const r = document.getElementById("raw-editor");'
+            'r.value = r.value + "\\n* TODO RAW_SAVED_LINE\\n";'
+            'r.dispatchEvent(new Event("input", { bubbles: true }));'
+        )
+        self.browser.press_key("s", ctrl=True)
+        self.browser.wait_for(
+            'document.querySelector("#toast-container .toast")?.textContent.includes("已儲存")'
+        )
+        self.browser.press_key("e", ctrl=True)
+        self.browser.wait_for(
+            '!document.getElementById("outline-view").classList.contains("hidden") && '
+            'document.getElementById("outline-view").textContent.includes("RAW_SAVED_LINE")'
+        )
+
+        # Ctrl+K opens cross-file search; searching img_e2e_kw + Enter jumps to the node
+        self.browser.press_key("k", ctrl=True)
+        self.browser.wait_for(
+            '!document.getElementById("search-modal").classList.contains("hidden") && '
+            'document.activeElement?.id === "search-input"'
+        )
+        self.browser.type_text("img_e2e_kw")
+        self.browser.wait_for(
+            'document.querySelectorAll("#search-results .search-result-item").length === 1'
+        )
+        self.browser.press_key("Enter")
+        self.browser.wait_for(
+            'document.getElementById("search-modal").classList.contains("hidden") && '
+            'document.querySelector(".org-node.selected .node-title")?.textContent === "圖片展示與搜尋項目"'
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

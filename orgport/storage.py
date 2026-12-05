@@ -47,6 +47,14 @@ class ConflictError(Exception):
 
 _ORG_FILENAME_RE = re.compile(r"^[\w\u4e00-\u9fff\u3400-\u4dbf\- ]+\.org$")
 _ASSET_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 ALLOWED_IMAGE_MIMES: Dict[str, str] = {
     "image/png": ".png",
@@ -65,6 +73,7 @@ EXT_TO_MIME: Dict[str, str] = {
 }
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_TOTAL_ASSETS_BYTES = 200 * 1024 * 1024
 
 
 def compute_etag(text: str) -> str:
@@ -72,8 +81,28 @@ def compute_etag(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+def _sanitize_header_title(raw_title: str) -> str:
+    """Strip CR/LF from #+TITLE: values to prevent Org directive/node injection."""
+    return re.sub(r"[\r\n]+", " ", raw_title).strip()
+
+
+def _detect_image_format(data: bytes) -> Optional[str]:
+    """Verify image magic bytes and return canonical extension (.png/.jpg/.gif/.webp)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
 def validate_org_filename(name: str) -> str:
     """Validate and return a safe .org filename (single path segment)."""
+    if "\n" in name or "\r" in name:
+        raise ValidationError("檔案名稱不可包含換行字元")
     cleaned = name.strip()
     if not cleaned:
         raise ValidationError("檔案名稱不可為空")
@@ -83,6 +112,9 @@ def validate_org_filename(name: str) -> str:
         cleaned = f"{cleaned}.org"
     if not _ORG_FILENAME_RE.match(cleaned):
         raise ValidationError("檔名僅允許英數字、中文、空格、連字號與底線，並以 .org 結尾")
+    stem = cleaned.split(".", 1)[0].strip().upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValidationError("檔案名稱不可使用系統保留名稱")
     return cleaned
 
 
@@ -202,20 +234,31 @@ class OrgStorage:
 
     def _seed_starter_files(self) -> None:
         with self._lock:
-            existing = list(self.data_dir.glob("*.org"))
+            existing = [p for p in self.data_dir.glob("*.org") if not p.is_symlink()]
             if not existing:
                 for fname, content in _build_starter_files().items():
                     _atomic_write_text(self.data_dir / fname, content)
 
+    def _is_safe_data_file(self, path: Path) -> bool:
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            return path.resolve().parent == self.data_dir
+        except OSError:
+            return False
+
     def _resolve_org_path(self, name: str) -> Tuple[str, Path]:
         safe_name = validate_org_filename(name)
-        target = (self.data_dir / safe_name).resolve()
+        raw_target = self.data_dir / safe_name
+        if raw_target.is_symlink():
+            raise ValidationError("不允許存取符號連結檔案")
+        target = raw_target.resolve()
         if target.parent != self.data_dir:
             raise ValidationError("不允許存取資料夾以外的路徑")
         return safe_name, target
 
     def _read_raw_text(self, path: Path) -> str:
-        if not path.is_file():
+        if not self._is_safe_data_file(path):
             raise NotFoundError(f"找不到檔案：{path.name}")
         return path.read_text(encoding="utf-8")
 
@@ -224,6 +267,8 @@ class OrgStorage:
         with self._lock:
             files_info: List[Dict[str, Any]] = []
             for p in sorted(self.data_dir.glob("*.org"), key=lambda x: (x.name.lower() == "archive.org", x.name.lower())):
+                if not self._is_safe_data_file(p):
+                    continue
                 try:
                     raw = p.read_text(encoding="utf-8")
                 except OSError:
@@ -260,7 +305,7 @@ class OrgStorage:
             safe_name, path = self._resolve_org_path(name)
             if path.exists():
                 raise ValidationError(f"檔案已存在：{safe_name}")
-            display_title = (title or safe_name[:-4]).strip()
+            display_title = _sanitize_header_title(title or safe_name[:-4]) or safe_name[:-4]
             starter = (
                 f"#+TITLE: {display_title}\n"
                 "#+TODO: TODO WAITING | DONE\n\n"
@@ -335,7 +380,7 @@ class OrgStorage:
             except KeyError as exc:
                 raise NotFoundError(str(exc)) from exc
 
-            archive_path = self.data_dir / "archive.org"
+            _, archive_path = self._resolve_org_path("archive.org")
             if archive_path.is_file():
                 existing_archive = archive_path.read_text(encoding="utf-8")
                 if existing_archive and not existing_archive.endswith("\n"):
@@ -379,7 +424,7 @@ class OrgStorage:
                 )
 
             if created_file:
-                display_title = (file_title or safe_name[:-4]).strip()
+                display_title = _sanitize_header_title(file_title or safe_name[:-4]) or safe_name[:-4]
                 doc = parse_org(
                     f"#+TITLE: {display_title}\n"
                     "#+TODO: TODO WAITING | DONE\n\n"
@@ -415,6 +460,8 @@ class OrgStorage:
                 self.data_dir.glob("*.org"),
                 key=lambda x: (x.name.lower() == "archive.org", x.name.lower()),
             ):
+                if not self._is_safe_data_file(p):
+                    continue
                 if exclude_archive and p.name.lower() == "archive.org":
                     continue
                 try:
@@ -435,7 +482,7 @@ class OrgStorage:
                 )
 
                 excluded_indices: Set[int] = set()
-                if safe_src == p.name and source_node_id:
+                if safe_src is not None and safe_src.lower() == p.name.lower() and source_node_id:
                     for idx, node in enumerate(doc.nodes):
                         if node.id == source_node_id:
                             start, end = get_subtree_range(doc.nodes, idx)
@@ -477,8 +524,11 @@ class OrgStorage:
 
             src_doc = parse_org(src_raw)
             clean_parent_id = str(target_parent_id).strip() if target_parent_id else None
+            is_same_file = (safe_src.lower() == safe_tgt.lower()) or (
+                tgt_path.exists() and os.path.samefile(src_path, tgt_path)
+            )
 
-            if safe_src == safe_tgt:
+            if is_same_file:
                 try:
                     updated_doc, moved_id = refile_node_within_doc(
                         src_doc, node_id, target_parent_id=clean_parent_id
@@ -492,7 +542,7 @@ class OrgStorage:
                 res = self.read_file(safe_src)
                 res["active_node_id"] = moved_id
                 res["refile"] = {
-                    "target_file": safe_tgt,
+                    "target_file": src_path.name,
                     "target_node_id": moved_id,
                     "created_file": False,
                 }
@@ -538,6 +588,8 @@ class OrgStorage:
     def _load_all_docs(self) -> Dict[str, OrgDocument]:
         docs: Dict[str, OrgDocument] = {}
         for p in sorted(self.data_dir.glob("*.org")):
+            if not self._is_safe_data_file(p):
+                continue
             try:
                 raw = p.read_text(encoding="utf-8")
             except OSError:
@@ -581,6 +633,12 @@ class OrgStorage:
         if not ext:
             raise ValidationError(f"不支援的圖片類型：{content_type}")
 
+        detected_ext = _detect_image_format(data)
+        if not detected_ext:
+            raise ValidationError("無效的圖片檔案內容（Magic Bytes 驗證失敗）")
+        if detected_ext != ext:
+            raise ValidationError("圖片實際格式與宣告的類型不符")
+
         ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         rand_hex = uuid.uuid4().hex[:6]
         filename = f"img_{ts}_{rand_hex}{ext}"
@@ -589,6 +647,13 @@ class OrgStorage:
             raise ValidationError("圖片儲存路徑不合法")
 
         with self._lock:
+            total_bytes = sum(
+                p.stat().st_size
+                for p in self.assets_dir.iterdir()
+                if p.is_file() and not p.is_symlink()
+            )
+            if total_bytes + len(data) > MAX_TOTAL_ASSETS_BYTES:
+                raise ValidationError("圖片資產總儲存空間已達上限")
             _atomic_write_bytes(target, data)
 
         return {
@@ -601,7 +666,10 @@ class OrgStorage:
     def get_asset_path(self, filename: str) -> Tuple[Path, str]:
         """Resolve an image asset path inside data/assets/ safely."""
         safe_name = validate_asset_filename(filename)
-        target = (self.assets_dir / safe_name).resolve()
+        raw_target = self.assets_dir / safe_name
+        if raw_target.is_symlink():
+            raise ValidationError("不允許存取符號連結圖片")
+        target = raw_target.resolve()
         if target.parent != self.assets_dir.resolve() or not target.is_file():
             raise NotFoundError(f"找不到圖片：{safe_name}")
         mime = EXT_TO_MIME.get(target.suffix.lower(), "application/octet-stream")

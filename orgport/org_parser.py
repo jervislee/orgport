@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_ACTIVE_KEYWORDS: Tuple[str, ...] = ("TODO", "WAITING")
 DEFAULT_DONE_KEYWORDS: Tuple[str, ...] = ("DONE",)
+MAX_HEADLINE_LEVEL = 20
 
 # Fixed English 3-letter weekday abbreviations so Windows locale never emits
 # localized weekdays inside Org timestamps.
@@ -23,10 +24,14 @@ _PRIORITY_RE = re.compile(r"^\[#([A-Za-z0-9])\]\s+(.*)$")
 _TAGS_RE = re.compile(r"^(.*?)\s+(:[A-Za-z0-9_@#%]+:(?:[A-Za-z0-9_@#%]+:)*)\s*$")
 _TAGS_ONLY_RE = re.compile(r"^(:[A-Za-z0-9_@#%]+:(?:[A-Za-z0-9_@#%]+:)*)$")
 _TODO_DIRECTIVE_RE = re.compile(r"^#\+(?:TODO|SEQ_TODO|TYP_TODO):\s*(.+)$", re.IGNORECASE)
+_TODO_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PRIORITY_TOKEN_RE = re.compile(r"^[A-Za-z0-9]$")
+_TAG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@#%]+$")
+_TIME_TOKEN_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 _PLANNING_KEY_RE = re.compile(r"(SCHEDULED|DEADLINE|CLOSED):")
 _TIMESTAMP_RE = re.compile(
-    r"^([<\[])(\d{4}-\d{2}-\d{2})(?:\s+[A-Za-z]{2,3})?(?:\s+(\d{1,2}:\d{2}))?(?:\s+([^>\]]+))?([>\]])"
+    r"^([<\[])(\d{4}-\d{2}-\d{2})(?:\s+[A-Za-z]{2,3})?(?:\s+(\d{1,2}:\d{2}))?(?:\s+([^>\]]+))?([>\]])$"
 )
 _CHECKLIST_RE = re.compile(r"^(\s*[-+*]\s+\[)([ Xx-])(\]\s+.*)$")
 _COOKIE_FRAC_RE = re.compile(r"\[(\d*)/(\d*)\]")
@@ -106,25 +111,87 @@ def parse_timestamp(ts_text: str) -> Optional[Dict[str, str]]:
     }
 
 
+def _validate_todo(val: Any) -> str:
+    if val is None:
+        return ""
+    raw = str(val)
+    if "\n" in raw or "\r" in raw:
+        raise ValueError("待辦狀態不可包含換行")
+    cleaned = raw.strip()
+    if cleaned and not _TODO_TOKEN_RE.match(cleaned):
+        raise ValueError(f"待辦狀態格式不合法：{cleaned}")
+    return cleaned
+
+
+def _validate_priority(val: Any) -> str:
+    if val is None:
+        return ""
+    raw = str(val)
+    if "\n" in raw or "\r" in raw:
+        raise ValueError("優先權不可包含換行")
+    cleaned = raw.strip()
+    if cleaned and not _PRIORITY_TOKEN_RE.match(cleaned):
+        raise ValueError(f"優先權僅允許單一英數字元：{cleaned}")
+    return cleaned
+
+
+def _validate_tags(raw_tags: Any) -> List[str]:
+    if raw_tags is None:
+        return []
+    if not isinstance(raw_tags, (list, tuple)):
+        raise ValueError("tags 必須為清單")
+    out: List[str] = []
+    for item in raw_tags:
+        raw = str(item)
+        if "\n" in raw or "\r" in raw:
+            raise ValueError("標籤不可包含換行")
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        if not _TAG_TOKEN_RE.match(cleaned):
+            raise ValueError(f"標籤格式不合法：{cleaned}")
+        out.append(cleaned)
+    return out
+
+
 def _normalize_date_input(val: Any) -> Optional[Dict[str, str]]:
     """Normalize dict or YYYY-MM-DD string into timestamp dict, or None to clear."""
     if val is None or val == "" or val is False:
         return None
     if isinstance(val, dict):
-        date_str = str(val.get("date") or "").strip()
+        date_raw = "" if val.get("date") is None else str(val.get("date"))
+        if "\n" in date_raw or "\r" in date_raw:
+            raise ValueError("日期不可包含換行")
+        date_str = date_raw.strip()
         if not date_str:
             return None
         _dt.date.fromisoformat(date_str)
-        time_str = str(val.get("time") or "").strip()
-        suffix = str(val.get("suffix") or "").strip()
+        time_raw = "" if val.get("time") is None else str(val.get("time"))
+        if "\n" in time_raw or "\r" in time_raw:
+            raise ValueError("時間不可包含換行")
+        time_str = time_raw.strip()
+        if time_str:
+            tm = _TIME_TOKEN_RE.match(time_str)
+            if not tm or not (0 <= int(tm.group(1)) <= 23 and 0 <= int(tm.group(2)) <= 59):
+                raise ValueError(f"時間格式不合法：{time_str}")
+        suffix_raw = "" if val.get("suffix") is None else str(val.get("suffix"))
+        if any(ch in suffix_raw for ch in ("\n", "\r", "<", ">", "[", "]")):
+            raise ValueError("時間戳後綴包含不合法字元")
+        suffix = suffix_raw.strip()
         raw = format_timestamp(date_str, time_str=time_str, suffix=suffix, active=True)
         return {"date": date_str, "time": time_str, "suffix": suffix, "raw": raw}
     if isinstance(val, str):
+        if "\n" in val or "\r" in val:
+            raise ValueError("日期不可包含換行")
         s = val.strip()
         if not s:
             return None
         parsed = parse_timestamp(s)
         if parsed:
+            if parsed.get("time"):
+                tm = _TIME_TOKEN_RE.match(parsed["time"])
+                if not tm or not (0 <= int(tm.group(1)) <= 23 and 0 <= int(tm.group(2)) <= 59):
+                    raise ValueError(f"時間格式不合法：{parsed['time']}")
             return parsed
         _dt.date.fromisoformat(s)
         raw = format_timestamp(s, active=True)
@@ -560,29 +627,38 @@ def add_node(
     if not clean_title:
         raise ValueError("Node title cannot be empty")
 
+    clean_todo = _validate_todo(todo)
+    clean_prio = _validate_priority(priority)
+    clean_tags = _validate_tags(tags)
     sched_obj = _normalize_date_input(scheduled)
     dead_obj = _normalize_date_input(deadline)
-    closed_val = _now_closed_timestamp() if todo in new_doc.done_keywords else None
+    closed_val = _now_closed_timestamp() if clean_todo in new_doc.done_keywords else None
 
-    target_level = max(1, int(level))
+    if isinstance(level, bool):
+        raise ValueError("Node level must be an integer")
+    target_level = int(level)
+    if target_level < 1 or target_level > MAX_HEADLINE_LEVEL:
+        raise ValueError(f"Node level must be between 1 and {MAX_HEADLINE_LEVEL}")
     insert_idx = len(new_doc.nodes)
 
     if after_id is not None:
         a_idx = _find_node_index(new_doc, after_id)
         _, insert_idx = get_subtree_range(new_doc.nodes, a_idx)
-        target_level = new_doc.nodes[a_idx].level
+        target_level = min(MAX_HEADLINE_LEVEL, max(1, new_doc.nodes[a_idx].level))
     elif parent_id is not None:
         p_idx = _find_node_index(new_doc, parent_id)
         _, insert_idx = get_subtree_range(new_doc.nodes, p_idx)
         target_level = new_doc.nodes[p_idx].level + 1
+        if target_level > MAX_HEADLINE_LEVEL:
+            raise ValueError(f"Node level cannot exceed {MAX_HEADLINE_LEVEL}")
 
     node = OrgNode(
         id="new",
         level=target_level,
-        todo=todo.strip(),
-        priority=priority.strip(),
+        todo=clean_todo,
+        priority=clean_prio,
         title=clean_title,
-        tags=[t.strip() for t in (tags or []) if t.strip()],
+        tags=clean_tags,
         scheduled=sched_obj,
         deadline=dead_obj,
         closed=closed_val,
@@ -611,7 +687,7 @@ def update_node(
         node.title = clean_title
 
     if "todo" in fields:
-        new_todo = str(fields["todo"] or "").strip()
+        new_todo = _validate_todo(fields["todo"])
         was_done = node.todo in new_doc.done_keywords
         is_done = new_todo in new_doc.done_keywords
         node.todo = new_todo
@@ -621,12 +697,10 @@ def update_node(
             node.closed = None
 
     if "priority" in fields:
-        prio = str(fields["priority"] or "").strip()
-        node.priority = prio[:1] if prio else ""
+        node.priority = _validate_priority(fields["priority"])
 
     if "tags" in fields:
-        raw_tags = fields["tags"] or []
-        node.tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        node.tags = _validate_tags(fields["tags"])
 
     if "scheduled" in fields:
         node.scheduled = _normalize_date_input(fields["scheduled"])
@@ -667,10 +741,12 @@ def promote_node(doc: OrgDocument, node_id: str) -> Tuple[OrgDocument, str]:
 
 
 def demote_node(doc: OrgDocument, node_id: str) -> Tuple[OrgDocument, str]:
-    """Demote a node and its subtree (increase star level by 1)."""
+    """Demote a node and its subtree (increase star level by 1, capped at MAX_HEADLINE_LEVEL)."""
     new_doc = copy.deepcopy(doc)
     idx = _find_node_index(new_doc, node_id)
     start, end = get_subtree_range(new_doc.nodes, idx)
+    if any(new_doc.nodes[i].level >= MAX_HEADLINE_LEVEL for i in range(start, end)):
+        raise ValueError(f"大綱層級不可超過 {MAX_HEADLINE_LEVEL}")
     for i in range(start, end):
         new_doc.nodes[i].level += 1
     return new_doc, node_id
@@ -836,7 +912,7 @@ def _rebase_subtree_levels(subtree: List[OrgNode], desired_root_level: int) -> N
     """Shift a subtree's headline levels so its root sits at desired_root_level."""
     delta = desired_root_level - subtree[0].level
     for item in subtree:
-        item.level = max(1, item.level + delta)
+        item.level = min(MAX_HEADLINE_LEVEL, max(1, item.level + delta))
 
 
 def extract_subtree(

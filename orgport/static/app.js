@@ -118,7 +118,10 @@
   async function apiFetch(url, options = {}) {
     const opts = {
       method: options.method || "GET",
-      headers: { ...(options.headers || {}) },
+      headers: {
+        "X-OrgPort-Client": "1",
+        ...(options.headers || {}),
+      },
     };
     if (options.json !== undefined) {
       opts.headers["Content-Type"] = "application/json; charset=utf-8";

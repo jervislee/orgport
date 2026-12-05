@@ -257,6 +257,152 @@ class TestOrgParser(unittest.TestCase):
         with self.assertRaises(ValueError):
             refile_node_within_doc(root_doc, "n2", target_parent_id="n3")
 
+    def test_custom_todo_directives_and_shortcuts(self) -> None:
+        src = (
+            "#+TODO: NEXT INPROGRESS(i) | DONE(d) CANCELLED(c)\n\n"
+            "* NEXT 第一步\n"
+            "* INPROGRESS 進行中\n"
+            "* CANCELLED 已取消\n"
+        )
+        doc = parse_org(src)
+        self.assertEqual(doc.active_keywords, ["NEXT", "INPROGRESS"])
+        self.assertEqual(doc.done_keywords, ["DONE", "CANCELLED"])
+        self.assertEqual([n.todo for n in doc.nodes], ["NEXT", "INPROGRESS", "CANCELLED"])
+
+        # Updating from active to CANCELLED records CLOSED; reverting clears it
+        fixed = dt.datetime(2026, 12, 5, 10, 15)
+        doc2, _ = update_node(doc, "n0", {"todo": "CANCELLED"}, now=fixed)
+        self.assertEqual(doc2.nodes[0].closed, "[2026-12-05 Sat 10:15]")
+        doc3, _ = update_node(doc2, "n0", {"todo": "INPROGRESS"}, now=fixed)
+        self.assertIsNone(doc3.nodes[0].closed)
+
+        # #+TODO without pipe treats last keyword as done
+        no_pipe = parse_org("#+TODO: QUEUED WORKING FINISHED\n* QUEUED A\n* FINISHED B\n")
+        self.assertEqual(no_pipe.active_keywords, ["QUEUED", "WORKING"])
+        self.assertEqual(no_pipe.done_keywords, ["FINISHED"])
+
+    def test_edge_case_documents_and_crlf(self) -> None:
+        empty_doc = parse_org("")
+        self.assertEqual(empty_doc.preamble, "")
+        self.assertEqual(empty_doc.nodes, [])
+        self.assertEqual(serialize_org(empty_doc), "")
+
+        preamble_only = parse_org("#+TITLE: 只有檔頭\n# 註解\n")
+        self.assertEqual(preamble_only.nodes, [])
+        self.assertEqual(serialize_org(preamble_only), "#+TITLE: 只有檔頭\n# 註解\n")
+
+        crlf_src = (
+            "#+TITLE: CRLF 測試\r\n\r\n"
+            "* TODO [#B] 含優先權與標籤 :t1:t2:\r\n"
+            "第一行\r\n第二行\r\n"
+            "* :onlytag:\r\n"
+            "* TODO\r\n"
+        )
+        doc = parse_org(crlf_src)
+        self.assertEqual(len(doc.nodes), 3)
+        self.assertEqual(doc.nodes[0].priority, "B")
+        self.assertEqual(doc.nodes[0].tags, ["t1", "t2"])
+        self.assertEqual(doc.nodes[0].body, "第一行\n第二行")
+        self.assertEqual(doc.nodes[1].title, "")
+        self.assertEqual(doc.nodes[1].tags, ["onlytag"])
+        self.assertEqual(doc.nodes[2].todo, "TODO")
+        self.assertEqual(doc.nodes[2].title, "")
+        self.assertNotIn("\r", serialize_org(doc))
+
+    def test_planning_order_indent_and_timestamp_validation(self) -> None:
+        src = (
+            "* TODO 保留排程順序與縮排\n"
+            "  SCHEDULED: <2026-12-05 Sat 08:00 +1d> DEADLINE: <2026-12-10 Thu 17:30 +1w -2d>\n"
+        )
+        doc = parse_org(src)
+        node = doc.nodes[0]
+        self.assertEqual(node.planning_indent, "  ")
+        self.assertEqual(node.planning_order, ["SCHEDULED", "DEADLINE"])
+        self.assertEqual(node.scheduled["time"], "08:00")
+        self.assertEqual(node.scheduled["suffix"], "+1d")
+        self.assertEqual(node.deadline["suffix"], "+1w -2d")
+        self.assertEqual(serialize_org(doc), src)
+
+        with self.assertRaises(ValueError):
+            update_node(doc, "n0", {"scheduled": "2026-13-45"})
+
+    def test_checklist_percentage_cookie_and_errors(self) -> None:
+        src = (
+            "* TODO 百分比進度 [0%]\n"
+            "- [ ] 項目一\n"
+            "+ [x] 項目二\n"
+            "* 純文字行\n"
+        )
+        doc = parse_org(src)
+        # Note '* 純文字行' is parsed as a level-1 headline; use indented bullet inside body
+        src2 = (
+            "* TODO 百分比進度 [0%]\n"
+            "- [ ] 項目一\n"
+            "+ [ ] 項目二\n"
+            "一般筆記\n"
+        )
+        doc2 = parse_org(src2)
+        doc2, _ = toggle_checklist_item(doc2, "n0", 0)
+        self.assertIn("[50%]", doc2.nodes[0].title)
+        doc2, _ = toggle_checklist_item(doc2, "n0", 1)
+        self.assertIn("[100%]", doc2.nodes[0].title)
+
+        with self.assertRaises(ValueError):
+            toggle_checklist_item(doc2, "n0", 2)  # non-checklist line
+        with self.assertRaises(ValueError):
+            toggle_checklist_item(doc2, "n0", 99)  # out of range
+
+    def test_tree_mutation_boundaries_and_validation(self) -> None:
+        doc = parse_org("* 第一項\n* 第二項\n")
+        up_noop, up_id = move_node_up(doc, "n0")
+        self.assertEqual([n.title for n in up_noop.nodes], ["第一項", "第二項"])
+        self.assertEqual(up_id, "n0")
+
+        down_noop, down_id = move_node_down(doc, "n1")
+        self.assertEqual([n.title for n in down_noop.nodes], ["第一項", "第二項"])
+        self.assertEqual(down_id, "n1")
+
+        sole_doc = parse_org("* 唯一\n")
+        empty_after, next_id = delete_node(sole_doc, "n0")
+        self.assertEqual(empty_after.nodes, [])
+        self.assertIsNone(next_id)
+
+        with self.assertRaises(ValueError):
+            add_node(doc, title="   ")
+        with self.assertRaises(ValueError):
+            update_node(doc, "n0", {"title": "\n  "})
+        with self.assertRaises(ValueError):
+            insert_subtree(doc, [])
+
+    def test_agenda_sorting_tiebreakers_and_search_edges(self) -> None:
+        today = dt.date(2026, 12, 5)
+        doc = parse_org(
+            "* TODO 同時有排程與到期\n"
+            "DEADLINE: <2026-12-05 Sat> SCHEDULED: <2026-12-07 Mon>\n"
+            "* 純排程無關鍵字\n"
+            "SCHEDULED: <2026-12-05 Sat>\n"
+            "* 純筆記不該進 Agenda\n"
+            "內文 keyword_hit\n"
+            "* TODO 遠期排程不該在 upcoming\n"
+            "SCHEDULED: <2026-12-25 Fri>\n"
+            "* WAITING 遠期等待應在 waiting\n"
+            "SCHEDULED: <2026-12-25 Fri>\n"
+        )
+        agenda = build_agenda({"mix.org": doc}, today=today)
+        today_titles = [x["title"] for x in agenda["today"]]
+        self.assertIn("同時有排程與到期", today_titles)
+        self.assertIn("純排程無關鍵字", today_titles)
+        self.assertEqual(agenda["upcoming"], [])
+        self.assertEqual(agenda["unscheduled"], [])
+        self.assertEqual([x["title"] for x in agenda["waiting"]], ["遠期等待應在 waiting"])
+
+        self.assertEqual(search_documents({"mix.org": doc}, "   "), [])
+        body_hits = search_documents({"mix.org": doc}, "KEYWORD_HIT")
+        self.assertEqual(len(body_hits), 1)
+        self.assertEqual(body_hits[0]["snippet"], "內文 keyword_hit")
+        file_hits = search_documents({"mix.org": doc}, "mix.org")
+        self.assertEqual(len(file_hits), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

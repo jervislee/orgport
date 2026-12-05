@@ -48,8 +48,11 @@ class TestOrgPortAPI(unittest.TestCase):
         json_body: Optional[Dict[str, Any]] = None,
         raw_body: Optional[bytes] = None,
         headers: Optional[Dict[str, str]] = None,
+        send_client_header: bool = True,
     ) -> Tuple[int, bytes, Dict[str, str]]:
         req_headers = dict(headers or {})
+        if send_client_header and method in ("POST", "PUT", "PATCH", "DELETE"):
+            req_headers.setdefault("X-OrgPort-Client", "1")
         body: Optional[bytes] = raw_body
         if json_body is not None:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
