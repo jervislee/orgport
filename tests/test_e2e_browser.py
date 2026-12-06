@@ -7,8 +7,10 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "orgport"))
@@ -448,6 +450,14 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
         open_inbox()
         assert_n0_badge("TODO")
 
+        # Lowercase 'x' and unshifted 'X' must do nothing
+        self.browser.press_key("x")
+        time.sleep(0.15)
+        assert_n0_badge("TODO")
+        self.browser.press_key("X")
+        time.sleep(0.15)
+        assert_n0_badge("TODO")
+
         # Shift+ArrowRight cycles only NOTE <-> TODO <-> WAITING (never DONE)
         self.browser.press_key("ArrowRight", shift=True)
         assert_n0_badge("WAITING")
@@ -464,22 +474,22 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
         self.browser.press_key("ArrowLeft", shift=True)
         assert_n0_badge("TODO")
 
-        # 'x' marks DONE (persisted), 'x' again reopens to TODO
-        self.browser.press_key("x")
+        # Shift+X marks DONE (persisted), Shift+X again reopens to TODO
+        self.browser.press_key("X", shift=True)
         assert_n0_badge("DONE")
         reload_and_open_inbox()
         assert_n0_badge("DONE")
-        self.browser.press_key("x")
+        self.browser.press_key("X", shift=True)
         assert_n0_badge("TODO")
 
         # DONE + Shift+ArrowLeft reopens to WAITING (last active keyword)
-        self.browser.press_key("x")
+        self.browser.press_key("X", shift=True)
         assert_n0_badge("DONE")
         self.browser.press_key("ArrowLeft", shift=True)
         assert_n0_badge("WAITING")
 
         # DONE + Shift+ArrowRight reopens to NOTE (cycle[0])
-        self.browser.press_key("x")
+        self.browser.press_key("X", shift=True)
         assert_n0_badge("DONE")
         self.browser.press_key("ArrowRight", shift=True)
         assert_n0_badge("NOTE")
@@ -504,13 +514,26 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
         )
         self.assertTrue(selected_key)
 
-        def assert_agenda_selected_badge(expected: str) -> None:
+        def assert_agenda_selected_badge(expected: str, expect_done_class: Optional[bool] = None) -> None:
+            done_cond = ""
+            if expect_done_class is True:
+                done_cond = ' && document.querySelector("#agenda-view .agenda-item.selected")?.classList.contains("is-done")'
+            elif expect_done_class is False:
+                done_cond = ' && !document.querySelector("#agenda-view .agenda-item.selected")?.classList.contains("is-done")'
             self.browser.wait_for(
                 'document.querySelector("#agenda-view .agenda-item.selected")?.dataset.agendaKey === '
                 f'{json.dumps(selected_key)} && '
                 'document.querySelector("#agenda-view .agenda-item.selected .todo-badge")'
-                f'?.textContent.trim() === {json.dumps(expected)}'
+                f'?.textContent.trim() === {json.dumps(expected)}{done_cond}'
             )
+
+        # Lowercase 'x' and unshifted 'X' must do nothing in Agenda
+        self.browser.press_key("x")
+        time.sleep(0.15)
+        assert_agenda_selected_badge("TODO")
+        self.browser.press_key("X")
+        time.sleep(0.15)
+        assert_agenda_selected_badge("TODO")
 
         # Dated items stay visible in Agenda even as NOTE; DONE is never entered via Shift+Arrow
         self.browser.press_key("ArrowRight", shift=True)
@@ -522,14 +545,29 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
         self.browser.press_key("ArrowLeft", shift=True)
         assert_agenda_selected_badge("TODO")
 
-        # 'x' on a non-repeating TODO in Agenda marks it DONE and removes it from the list
-        self.browser.press_key("x")
+        # Shift+X marks selected Agenda item DONE and keeps it visible with .is-done
+        self.browser.press_key("X", shift=True)
+        assert_agenda_selected_badge("DONE", expect_done_class=True)
+
+        # Shift+X again reopens it in place to TODO (removes .is-done, no duplicate item)
+        self.browser.press_key("X", shift=True)
+        assert_agenda_selected_badge("TODO", expect_done_class=False)
+        matching_count = self.browser.eval(
+            'Array.from(document.querySelectorAll("#agenda-view .agenda-item"))'
+            f'.filter(el => el.dataset.agendaKey === {json.dumps(selected_key)}).length'
+        )
+        self.assertEqual(matching_count, 1)
+
+        # Shift+X again marks DONE (still visible), then clicking #nav-agenda clears retained DONE items
+        self.browser.press_key("X", shift=True)
+        assert_agenda_selected_badge("DONE", expect_done_class=True)
+        self.browser.eval('document.getElementById("nav-agenda").click()')
         self.browser.wait_for(
             'Array.from(document.querySelectorAll("#agenda-view .agenda-item"))'
             f'.every(el => el.dataset.agendaKey !== {json.dumps(selected_key)})'
         )
 
-        # 3. Repeating task: 'x' advances the date by +1w and stays TODO
+        # 3. Repeating task: Shift+X advances the date by +1w and stays TODO
         self.browser.eval(
             """(async () => {
                 const doc = await fetch("/api/files/inbox.org").then(r => r.json());
@@ -550,13 +588,13 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
             'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-05") && '
             'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("+1w")'
         )
-        self.browser.press_key("x")
+        self.browser.press_key("X", shift=True)
         self.browser.wait_for(
             'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-12")'
         )
         assert_n0_badge("TODO")
 
-        # 4. Shortcuts modal documents Shift + <- / -> and x
+        # 4. Shortcuts modal documents Shift + <- / -> and Shift + X (no standalone lowercase x)
         self.browser.press_key("?")
         self.browser.wait_for('!document.getElementById("shortcuts-modal").classList.contains("hidden")')
         has_shift_arrow_doc = self.browser.eval(
@@ -565,12 +603,18 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
             'tr.textContent.includes("←") && tr.textContent.includes("→"))'
         )
         self.assertTrue(has_shift_arrow_doc, "#shortcuts-modal 應說明 Shift + ← / → 快捷鍵")
-        has_x_doc = self.browser.eval(
+        has_shift_x_doc = self.browser.eval(
             'Array.from(document.querySelectorAll("#shortcuts-modal .shortcut-table tr"))'
-            '.some(tr => Array.from(tr.querySelectorAll("kbd")).some(k => k.textContent.trim() === "x") && '
-            'tr.textContent.includes("DONE"))'
+            '.some(tr => { '
+            'const kbds = Array.from(tr.querySelectorAll("kbd")).map(k => k.textContent.trim()); '
+            'return kbds.includes("Shift") && kbds.includes("X") && tr.textContent.includes("DONE"); })'
         )
-        self.assertTrue(has_x_doc, "#shortcuts-modal 應說明 x（切換 DONE）快捷鍵")
+        self.assertTrue(has_shift_x_doc, "#shortcuts-modal 應說明 Shift + X（切換 DONE）快捷鍵")
+        has_standalone_x = self.browser.eval(
+            'Array.from(document.querySelectorAll("#shortcuts-modal kbd"))'
+            '.some(k => k.textContent.trim() === "x")'
+        )
+        self.assertFalse(has_standalone_x, "#shortcuts-modal 不應保留單獨的小寫 x 快捷鍵")
 
 
 if __name__ == "__main__":

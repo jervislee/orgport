@@ -17,6 +17,7 @@
     focusRegion: "content", // "content" | "sidebar"
     sidebarSelectedKey: "__agenda__",
     agendaSelectedKey: null,
+    agendaSessionCompleted: new Map(), // agendaKey -> { sectionKey, item }
     selectedNodeId: null,
     editingTitleId: null,
     editingBodyId: null,
@@ -270,18 +271,61 @@
     }
   }
 
-  function findAgendaItemByKey(agendaKey) {
+  function findAgendaEntryByKey(agendaKey) {
     const ag = state.agenda;
     if (!ag || !agendaKey) return null;
     for (const secKey of ["overdue", "today", "upcoming", "waiting", "unscheduled"]) {
       const items = ag[secKey] || [];
       for (const item of items) {
         if (`${item.filename}::${item.node_id}` === agendaKey) {
-          return item;
+          return { sectionKey: secKey, item };
         }
       }
     }
     return null;
+  }
+
+  function findAgendaItemByKey(agendaKey) {
+    return findAgendaEntryByKey(agendaKey)?.item || null;
+  }
+
+  function isAgendaItemDone(item) {
+    if (!item || !item.todo) return false;
+    const done = item.done_keywords?.length ? item.done_keywords : ["DONE"];
+    return done.includes(item.todo);
+  }
+
+  function buildUpdatedAgendaItem(baseItem, updatedNode, docRes) {
+    return {
+      ...baseItem,
+      todo: updatedNode.todo,
+      priority: updatedNode.priority,
+      title: updatedNode.title,
+      tags: Array.isArray(updatedNode.tags) ? updatedNode.tags : baseItem.tags,
+      scheduled: updatedNode.scheduled ?? null,
+      deadline: updatedNode.deadline ?? null,
+      checklist_stats: updatedNode.checklist_stats || baseItem.checklist_stats,
+      outline_path: updatedNode.outline_path || baseItem.outline_path,
+      active_keywords: docRes?.active_keywords || baseItem.active_keywords || ["TODO", "WAITING"],
+      done_keywords: docRes?.done_keywords || baseItem.done_keywords || ["DONE"],
+    };
+  }
+
+  function syncAgendaSessionCompleted(filename, nodeId, docRes) {
+    const agendaKey = `${filename}::${nodeId}`;
+    const entry = state.agendaSessionCompleted.get(agendaKey);
+    if (!entry || !docRes || !Array.isArray(docRes.nodes)) return;
+    const updatedNode = docRes.nodes.find((n) => n.id === nodeId);
+    if (!updatedNode) {
+      state.agendaSessionCompleted.delete(agendaKey);
+      return;
+    }
+    const doneKeywords = docRes.done_keywords || ["DONE"];
+    if (doneKeywords.includes(updatedNode.todo)) {
+      entry.item = buildUpdatedAgendaItem(entry.item, updatedNode, docRes);
+    } else {
+      state.agendaSessionCompleted.delete(agendaKey);
+    }
   }
 
   function notifyIfRepeaterAdvanced(prevNode, targetDone, updatedDoc, nodeId) {
@@ -323,12 +367,25 @@
 
   async function setAgendaItemTodo(item, targetTodo) {
     if (!item) return;
+    const agendaKey = `${item.filename}::${item.node_id}`;
+    const currentEntry = findAgendaEntryByKey(agendaKey);
+    const sectionKey = currentEntry?.sectionKey || "today";
     const res = await apiFetch(
       `/api/files/${encodeURIComponent(item.filename)}/nodes/${encodeURIComponent(item.node_id)}`,
       { method: "PATCH", json: { todo: targetTodo } }
     );
+    const updatedNode = (res?.nodes || []).find((n) => n.id === item.node_id);
+    const doneKeywords = res?.done_keywords || ["DONE"];
+    if (updatedNode && doneKeywords.includes(updatedNode.todo)) {
+      state.agendaSessionCompleted.set(agendaKey, {
+        sectionKey,
+        item: buildUpdatedAgendaItem(item, updatedNode, res),
+      });
+    } else {
+      state.agendaSessionCompleted.delete(agendaKey);
+    }
     notifyIfRepeaterAdvanced(item, targetTodo, res, item.node_id);
-    await Promise.all([loadAgenda(), refreshSidebarFiles()]);
+    await Promise.all([loadAgenda({ preserveSessionCompleted: true }), refreshSidebarFiles()]);
   }
 
   async function setOutlineNodeTodo(node, targetTodo) {
@@ -339,7 +396,7 @@
 
   async function cycleAgendaItemTodo(item, delta = 1, includeDone = true) {
     if (!item) return;
-    await setAgendaItemTodo(item, nextTodoState(item.todo, null, delta, includeDone));
+    await setAgendaItemTodo(item, nextTodoState(item.todo, item, delta, includeDone));
   }
 
   async function cycleOutlineNodeTodo(node, delta = 1, includeDone = true) {
@@ -598,6 +655,9 @@
     state.doc = null;
     state.editingBodyId = null;
     state.editingTitleId = null;
+    if (!options.preserveSessionCompleted) {
+      state.agendaSessionCompleted.clear();
+    }
     if (options.keepFocusRegion === "sidebar") {
       state.focusRegion = "sidebar";
     } else {
@@ -606,6 +666,20 @@
       blurActiveButton();
     }
     const data = await apiFetch("/api/agenda");
+    if (options.preserveSessionCompleted && state.agendaSessionCompleted.size > 0) {
+      const presentKeys = new Set();
+      for (const secKey of ["overdue", "today", "upcoming", "waiting", "unscheduled"]) {
+        for (const it of data[secKey] || []) {
+          presentKeys.add(`${it.filename}::${it.node_id}`);
+        }
+      }
+      for (const [key, entry] of state.agendaSessionCompleted.entries()) {
+        if (!presentKeys.has(key)) {
+          const bucket = Array.isArray(data[entry.sectionKey]) ? entry.sectionKey : "today";
+          data[bucket].push(entry.item);
+        }
+      }
+    }
     state.agenda = data;
     syncFocusRegionClass();
     renderHeader();
@@ -680,7 +754,9 @@
     );
 
     if (state.agenda) {
-      const dueCount = (state.agenda.overdue?.length || 0) + (state.agenda.today?.length || 0);
+      const dueCount =
+        (state.agenda.overdue || []).filter((x) => !isAgendaItemDone(x)).length +
+        (state.agenda.today || []).filter((x) => !isAgendaItemDone(x)).length;
       elAgendaBadge.textContent = String(dueCount);
       elAgendaBadge.classList.toggle("hidden", dueCount === 0);
     }
@@ -829,8 +905,11 @@
 
   function createAgendaItem(item) {
     const agendaKey = `${item.filename}::${item.node_id}`;
+    const isDone = isAgendaItemDone(item);
     const li = document.createElement("li");
-    li.className = `agenda-item ${state.agendaSelectedKey === agendaKey ? "selected" : ""}`;
+    li.className = `agenda-item ${state.agendaSelectedKey === agendaKey ? "selected" : ""} ${
+      isDone ? "is-done" : ""
+    }`;
     li.dataset.filename = item.filename;
     li.dataset.nodeId = item.node_id;
     li.dataset.agendaKey = agendaKey;
@@ -838,9 +917,9 @@
     li.dataset.deadline = item.deadline?.date || "";
 
     const badge = document.createElement("button");
-    badge.className = `todo-badge ${badgeClassForTodo(item.todo)}`;
+    badge.className = `todo-badge ${badgeClassForTodo(item.todo, item)}`;
     badge.textContent = item.todo || "NOTE";
-    badge.title = "點擊切換狀態（Shift+←/→ 切換進行中狀態，x 標記完成）";
+    badge.title = "點擊切換狀態（Shift+←/→ 切換進行中狀態，Shift+X 標記完成）";
     badge.onclick = async (e) => {
       e.stopPropagation();
       await cycleAgendaItemTodo(item, 1, true);
@@ -1055,7 +1134,7 @@
     const badge = document.createElement("button");
     badge.className = `todo-badge ${badgeClassForTodo(node.todo, doc)}`;
     badge.textContent = node.todo || "NOTE";
-    badge.title = "點擊切換狀態（Shift+←/→ 切換進行中狀態，x 標記完成）";
+    badge.title = "點擊切換狀態（Shift+←/→ 切換進行中狀態，Shift+X 標記完成）";
     badge.onclick = async (e) => {
       e.stopPropagation();
       await cycleOutlineNodeTodo(node, 1, true);
@@ -1635,8 +1714,11 @@
       deadline: deadBuilt.value,
     };
     closeDatePopover();
-    await patchNode(filename, nodeId, payload);
-    if (state.mode === "agenda") await loadAgenda();
+    const res = await patchNode(filename, nodeId, payload);
+    if (state.mode === "agenda") {
+      syncAgendaSessionCompleted(filename, nodeId, res);
+      await loadAgenda({ preserveSessionCompleted: true });
+    }
   }
 
   $("#btn-save-dates").onclick = applyDatePopover;
@@ -1751,9 +1833,12 @@
     if (!state.tagTarget) return;
     const { filename, nodeId } = state.tagTarget;
     const tags = parseTagsInput(elInputTags.value);
-    await patchNode(filename, nodeId, { tags });
+    const res = await patchNode(filename, nodeId, { tags });
     closeTagPopover();
-    if (state.mode === "agenda") await loadAgenda();
+    if (state.mode === "agenda") {
+      syncAgendaSessionCompleted(filename, nodeId, res);
+      await loadAgenda({ preserveSessionCompleted: true });
+    }
   }
 
   $("#btn-close-tag-popover").onclick = closeTagPopover;
@@ -1937,7 +2022,7 @@
       res.created_file ? `已建立 ${actualFilename} 並新增項目` : `已新增至 ${actualFilename}`
     );
     await refreshSidebarFiles();
-    if (state.mode === "agenda") await loadAgenda();
+    if (state.mode === "agenda") await loadAgenda({ preserveSessionCompleted: true });
     else if (state.currentFile === actualFilename) await openFile(actualFilename, { keepMode: true });
   };
 
@@ -2423,6 +2508,38 @@
       e.shiftKey &&
       !e.altKey &&
       !mod &&
+      e.key === "X" &&
+      state.focusRegion === "content"
+    ) {
+      if (state.mode === "outline" && state.currentFile && state.selectedNodeId) {
+        const node = (state.doc?.nodes || []).find((n) => n.id === state.selectedNodeId);
+        if (node) {
+          e.preventDefault();
+          await setOutlineNodeTodo(node, toggleDoneState(node.todo, state.doc));
+          return;
+        }
+      } else if (state.mode === "agenda") {
+        const visibleItems = Array.from(
+          elAgendaView.querySelectorAll(".agenda-group:not(.collapsed) .agenda-item")
+        );
+        const currentEl = visibleItems.find(
+          (el) => el.dataset.agendaKey === state.agendaSelectedKey
+        );
+        if (currentEl) {
+          const agendaItem = findAgendaItemByKey(currentEl.dataset.agendaKey);
+          if (agendaItem) {
+            e.preventDefault();
+            await setAgendaItemTodo(agendaItem, toggleDoneState(agendaItem.todo, agendaItem));
+            return;
+          }
+        }
+      }
+    }
+
+    if (
+      e.shiftKey &&
+      !e.altKey &&
+      !mod &&
       (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
       state.focusRegion === "content"
     ) {
@@ -2599,8 +2716,7 @@
       isPlainKey &&
       (e.key.toLowerCase() === "s" ||
         e.key.toLowerCase() === "d" ||
-        e.key.toLowerCase() === "t" ||
-        e.key.toLowerCase() === "x")
+        e.key.toLowerCase() === "t")
     ) {
       const key = e.key.toLowerCase();
       const visibleItems = Array.from(
@@ -2612,12 +2728,6 @@
       if (currentEl) {
         e.preventDefault();
         const agendaItem = findAgendaItemByKey(currentEl.dataset.agendaKey);
-        if (key === "x") {
-          if (agendaItem) {
-            await setAgendaItemTodo(agendaItem, toggleDoneState(agendaItem.todo, null));
-          }
-          return;
-        }
         if (key === "t") {
           const anchor = currentEl.querySelector(".agenda-title-line") || currentEl;
           await openTagPopover(
@@ -2670,11 +2780,6 @@
           if (key === "e") {
             e.preventDefault();
             startEditBody(node.id);
-            return;
-          }
-          if (key === "x") {
-            e.preventDefault();
-            await setOutlineNodeTodo(node, toggleDoneState(node.todo, state.doc));
             return;
           }
           if (key === "t") {

@@ -490,6 +490,13 @@ code {
   background: #f5f8fc;
   box-shadow: inset 3px 0 0 var(--accent);
 }
+.agenda-item.is-done {
+  opacity: 0.72;
+}
+.agenda-item.is-done .agenda-title {
+  text-decoration: line-through;
+  color: var(--muted);
+}
 
 .agenda-main {
   flex: 1;
