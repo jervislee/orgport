@@ -421,6 +421,157 @@ class TestOrgPortBrowserE2E(unittest.TestCase):
         self.browser.press_key("Escape")
         self.browser.wait_for('document.getElementById("date-popover").classList.contains("hidden")')
 
+    def test_shift_arrow_cycles_todo_state_outline_and_agenda(self) -> None:
+        self._open_home_ready()
+
+        def open_inbox() -> None:
+            self.browser.eval(
+                'document.querySelector(\'#file-list .file-row[data-sidebar-key="inbox.org"] .file-btn\').click()'
+            )
+            self.browser.wait_for(
+                'document.querySelector("#view-title").textContent === "inbox.org" && '
+                'document.querySelector(".org-node.selected")?.dataset.nodeId === "n0"'
+            )
+
+        def assert_n0_badge(expected: str) -> None:
+            self.browser.wait_for(
+                'document.querySelector(".org-node[data-node-id=\\"n0\\"] .todo-badge")'
+                f'?.textContent.trim() === {json.dumps(expected)}'
+            )
+
+        def reload_and_open_inbox() -> None:
+            self.browser.navigate(self.base_url)
+            self.browser.wait_for('document.querySelectorAll("#file-list .file-row").length >= 3')
+            open_inbox()
+
+        # 1. Outline view: inbox.org n0 starts as TODO
+        open_inbox()
+        assert_n0_badge("TODO")
+
+        # Shift+ArrowRight cycles only NOTE <-> TODO <-> WAITING (never DONE)
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_n0_badge("WAITING")
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_n0_badge("NOTE")
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_n0_badge("TODO")
+
+        # Shift+ArrowLeft cycles backwards (never DONE)
+        self.browser.press_key("ArrowLeft", shift=True)
+        assert_n0_badge("NOTE")
+        self.browser.press_key("ArrowLeft", shift=True)
+        assert_n0_badge("WAITING")
+        self.browser.press_key("ArrowLeft", shift=True)
+        assert_n0_badge("TODO")
+
+        # 'x' marks DONE (persisted), 'x' again reopens to TODO
+        self.browser.press_key("x")
+        assert_n0_badge("DONE")
+        reload_and_open_inbox()
+        assert_n0_badge("DONE")
+        self.browser.press_key("x")
+        assert_n0_badge("TODO")
+
+        # DONE + Shift+ArrowLeft reopens to WAITING (last active keyword)
+        self.browser.press_key("x")
+        assert_n0_badge("DONE")
+        self.browser.press_key("ArrowLeft", shift=True)
+        assert_n0_badge("WAITING")
+
+        # DONE + Shift+ArrowRight reopens to NOTE (cycle[0])
+        self.browser.press_key("x")
+        assert_n0_badge("DONE")
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_n0_badge("NOTE")
+
+        # Restore to TODO: NOTE -> TODO via Shift+ArrowRight
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_n0_badge("TODO")
+
+        # 2. Agenda view: select first dated TODO item via ArrowDown
+        self.browser.eval('document.getElementById("nav-agenda").click()')
+        self.browser.wait_for(
+            '!document.getElementById("agenda-view").classList.contains("hidden") && '
+            'document.querySelectorAll("#agenda-view .agenda-item").length >= 1'
+        )
+        self.browser.press_key("ArrowDown")
+        self.browser.wait_for(
+            'document.querySelector("#agenda-view .agenda-item.selected .todo-badge")'
+            '?.textContent.trim() === "TODO"'
+        )
+        selected_key = self.browser.eval(
+            'document.querySelector("#agenda-view .agenda-item.selected")?.dataset.agendaKey'
+        )
+        self.assertTrue(selected_key)
+
+        def assert_agenda_selected_badge(expected: str) -> None:
+            self.browser.wait_for(
+                'document.querySelector("#agenda-view .agenda-item.selected")?.dataset.agendaKey === '
+                f'{json.dumps(selected_key)} && '
+                'document.querySelector("#agenda-view .agenda-item.selected .todo-badge")'
+                f'?.textContent.trim() === {json.dumps(expected)}'
+            )
+
+        # Dated items stay visible in Agenda even as NOTE; DONE is never entered via Shift+Arrow
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_agenda_selected_badge("WAITING")
+        self.browser.press_key("ArrowRight", shift=True)
+        assert_agenda_selected_badge("NOTE")
+        self.browser.press_key("ArrowLeft", shift=True)
+        assert_agenda_selected_badge("WAITING")
+        self.browser.press_key("ArrowLeft", shift=True)
+        assert_agenda_selected_badge("TODO")
+
+        # 'x' on a non-repeating TODO in Agenda marks it DONE and removes it from the list
+        self.browser.press_key("x")
+        self.browser.wait_for(
+            'Array.from(document.querySelectorAll("#agenda-view .agenda-item"))'
+            f'.every(el => el.dataset.agendaKey !== {json.dumps(selected_key)})'
+        )
+
+        # 3. Repeating task: 'x' advances the date by +1w and stays TODO
+        self.browser.eval(
+            """(async () => {
+                const doc = await fetch("/api/files/inbox.org").then(r => r.json());
+                const res = await fetch("/api/files/inbox.org/nodes/n0", {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json", "X-OrgPort-Client": "1" },
+                    body: JSON.stringify({
+                        todo: "TODO",
+                        scheduled: { date: "2026-12-05", repeater: "+1w" },
+                        etag: doc.etag
+                    })
+                });
+                return res.status;
+            })()"""
+        )
+        reload_and_open_inbox()
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-05") && '
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("+1w")'
+        )
+        self.browser.press_key("x")
+        self.browser.wait_for(
+            'document.querySelector(".org-node[data-node-id=\\"n0\\"] .node-dates")?.textContent.includes("2026-12-12")'
+        )
+        assert_n0_badge("TODO")
+
+        # 4. Shortcuts modal documents Shift + <- / -> and x
+        self.browser.press_key("?")
+        self.browser.wait_for('!document.getElementById("shortcuts-modal").classList.contains("hidden")')
+        has_shift_arrow_doc = self.browser.eval(
+            'Array.from(document.querySelectorAll("#shortcuts-modal .shortcut-table tr"))'
+            '.some(tr => tr.textContent.includes("Shift") && '
+            'tr.textContent.includes("←") && tr.textContent.includes("→"))'
+        )
+        self.assertTrue(has_shift_arrow_doc, "#shortcuts-modal 應說明 Shift + ← / → 快捷鍵")
+        has_x_doc = self.browser.eval(
+            'Array.from(document.querySelectorAll("#shortcuts-modal .shortcut-table tr"))'
+            '.some(tr => Array.from(tr.querySelectorAll("kbd")).some(k => k.textContent.trim() === "x") && '
+            'tr.textContent.includes("DONE"))'
+        )
+        self.assertTrue(has_x_doc, "#shortcuts-modal 應說明 x（切換 DONE）快捷鍵")
+
 
 if __name__ == "__main__":
     unittest.main()

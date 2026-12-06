@@ -303,12 +303,48 @@
     );
   }
 
-  function nextTodoState(current, doc) {
-    const cycle = doc
-      ? ["", ...(doc.active_keywords || ["TODO", "WAITING"]), ...(doc.done_keywords || ["DONE"])]
-      : STATE_CYCLE;
+  function nextTodoState(current, doc, delta = 1, includeDone = true) {
+    const active = doc?.active_keywords?.length ? doc.active_keywords : ["TODO", "WAITING"];
+    const done = doc?.done_keywords?.length ? doc.done_keywords : ["DONE"];
+    const cycle = includeDone ? ["", ...active, ...done] : ["", ...active];
     const idx = cycle.indexOf(current || "");
-    return cycle[(idx + 1) % cycle.length];
+    const base = idx === -1 ? (delta > 0 ? -1 : 0) : idx;
+    return cycle[(base + delta + cycle.length) % cycle.length];
+  }
+
+  function toggleDoneState(current, doc) {
+    const active = doc?.active_keywords?.length ? doc.active_keywords : ["TODO", "WAITING"];
+    const done = doc?.done_keywords?.length ? doc.done_keywords : ["DONE"];
+    if (done.includes(current || "")) {
+      return active[0] || "";
+    }
+    return done[0] || "DONE";
+  }
+
+  async function setAgendaItemTodo(item, targetTodo) {
+    if (!item) return;
+    const res = await apiFetch(
+      `/api/files/${encodeURIComponent(item.filename)}/nodes/${encodeURIComponent(item.node_id)}`,
+      { method: "PATCH", json: { todo: targetTodo } }
+    );
+    notifyIfRepeaterAdvanced(item, targetTodo, res, item.node_id);
+    await Promise.all([loadAgenda(), refreshSidebarFiles()]);
+  }
+
+  async function setOutlineNodeTodo(node, targetTodo) {
+    if (!node || !state.currentFile) return;
+    const res = await patchNode(state.currentFile, node.id, { todo: targetTodo });
+    notifyIfRepeaterAdvanced(node, targetTodo, res, node.id);
+  }
+
+  async function cycleAgendaItemTodo(item, delta = 1, includeDone = true) {
+    if (!item) return;
+    await setAgendaItemTodo(item, nextTodoState(item.todo, null, delta, includeDone));
+  }
+
+  async function cycleOutlineNodeTodo(node, delta = 1, includeDone = true) {
+    if (!node || !state.currentFile) return;
+    await setOutlineNodeTodo(node, nextTodoState(node.todo, state.doc, delta, includeDone));
   }
 
   function badgeClassForTodo(todo, doc) {
@@ -804,16 +840,10 @@
     const badge = document.createElement("button");
     badge.className = `todo-badge ${badgeClassForTodo(item.todo)}`;
     badge.textContent = item.todo || "NOTE";
-    badge.title = "點擊切換狀態";
+    badge.title = "點擊切換狀態（Shift+←/→ 切換進行中狀態，x 標記完成）";
     badge.onclick = async (e) => {
       e.stopPropagation();
-      const next = nextTodoState(item.todo);
-      const res = await apiFetch(
-        `/api/files/${encodeURIComponent(item.filename)}/nodes/${encodeURIComponent(item.node_id)}`,
-        { method: "PATCH", json: { todo: next } }
-      );
-      notifyIfRepeaterAdvanced(item, next, res, item.node_id);
-      await Promise.all([loadAgenda(), refreshSidebarFiles()]);
+      await cycleAgendaItemTodo(item, 1, true);
     };
     li.appendChild(badge);
 
@@ -1025,12 +1055,10 @@
     const badge = document.createElement("button");
     badge.className = `todo-badge ${badgeClassForTodo(node.todo, doc)}`;
     badge.textContent = node.todo || "NOTE";
-    badge.title = "點擊切換狀態";
+    badge.title = "點擊切換狀態（Shift+←/→ 切換進行中狀態，x 標記完成）";
     badge.onclick = async (e) => {
       e.stopPropagation();
-      const next = nextTodoState(node.todo, doc);
-      const res = await patchNode(state.currentFile, node.id, { todo: next });
-      notifyIfRepeaterAdvanced(node, next, res, node.id);
+      await cycleOutlineNodeTodo(node, 1, true);
     };
     headRow.appendChild(badge);
 
@@ -2391,6 +2419,39 @@
 
     const isPlainKey = !e.altKey && !mod && !e.shiftKey;
 
+    if (
+      e.shiftKey &&
+      !e.altKey &&
+      !mod &&
+      (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+      state.focusRegion === "content"
+    ) {
+      const delta = e.key === "ArrowRight" ? 1 : -1;
+      if (state.mode === "outline" && state.currentFile && state.selectedNodeId) {
+        const node = (state.doc?.nodes || []).find((n) => n.id === state.selectedNodeId);
+        if (node) {
+          e.preventDefault();
+          await cycleOutlineNodeTodo(node, delta, false);
+          return;
+        }
+      } else if (state.mode === "agenda") {
+        const visibleItems = Array.from(
+          elAgendaView.querySelectorAll(".agenda-group:not(.collapsed) .agenda-item")
+        );
+        const currentEl = visibleItems.find(
+          (el) => el.dataset.agendaKey === state.agendaSelectedKey
+        );
+        if (currentEl) {
+          const agendaItem = findAgendaItemByKey(currentEl.dataset.agendaKey);
+          if (agendaItem) {
+            e.preventDefault();
+            await cycleAgendaItemTodo(agendaItem, delta, false);
+            return;
+          }
+        }
+      }
+    }
+
     // Arrow-key navigation across Sidebar <-> Outline <-> Agenda
     if (isPlainKey && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter"].includes(e.key)) {
       if (state.focusRegion === "sidebar") {
@@ -2536,7 +2597,10 @@
       state.mode === "agenda" &&
       state.focusRegion === "content" &&
       isPlainKey &&
-      (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "d" || e.key.toLowerCase() === "t")
+      (e.key.toLowerCase() === "s" ||
+        e.key.toLowerCase() === "d" ||
+        e.key.toLowerCase() === "t" ||
+        e.key.toLowerCase() === "x")
     ) {
       const key = e.key.toLowerCase();
       const visibleItems = Array.from(
@@ -2548,6 +2612,12 @@
       if (currentEl) {
         e.preventDefault();
         const agendaItem = findAgendaItemByKey(currentEl.dataset.agendaKey);
+        if (key === "x") {
+          if (agendaItem) {
+            await setAgendaItemTodo(agendaItem, toggleDoneState(agendaItem.todo, null));
+          }
+          return;
+        }
         if (key === "t") {
           const anchor = currentEl.querySelector(".agenda-title-line") || currentEl;
           await openTagPopover(
@@ -2602,6 +2672,11 @@
             startEditBody(node.id);
             return;
           }
+          if (key === "x") {
+            e.preventDefault();
+            await setOutlineNodeTodo(node, toggleDoneState(node.todo, state.doc));
+            return;
+          }
           if (key === "t") {
             e.preventDefault();
             const nodeEl = document.querySelector(
@@ -2651,7 +2726,7 @@
         if (node && node.has_children) toggleNodeCollapse(node.id);
         return;
       }
-      if (e.altKey && state.selectedNodeId) {
+      if (e.altKey && !e.shiftKey && !mod && state.selectedNodeId) {
         if (e.key === "ArrowLeft") {
           e.preventDefault();
           await runNodeAction(state.currentFile, state.selectedNodeId, { action: "promote" });
